@@ -1,0 +1,31 @@
+[Unit]
+Description=MoonDrop mesh relay (Domestic Primary)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+DynamicUser=yes
+StateDirectory=moondrop-relay
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/moondrop-relay
+UMask=0077
+# 可把通配符收紧到已登记的具体网络名。中继不需要 TUN 或 NET_ADMIN。
+ExecStart=/usr/local/bin/moondrop-relay --instance-name moondrop-cn --no-tun --listeners tcp://0.0.0.0:11010 udp://0.0.0.0:11010 --relay-network-whitelist "moondrop-*"
+Restart=on-failure
+RestartSec=5s
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectControlGroups=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+CapabilityBoundingSet=
+LockPersonality=yes
+
+[Install]
+WantedBy=multi-user.target

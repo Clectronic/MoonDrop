@@ -1,0 +1,9 @@
+FROM golang:1 AS builder
+ARG TS_VERSION
+RUN CGO_ENABLED=0 go install "tailscale.com/cmd/derper@${TS_VERSION}"
+
+FROM debian:bookworm-slim
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates \
+    && rm -rf /var/lib/apt/lists/* && install -d -m 0700 /var/lib/derper
+COPY --from=builder /go/bin/derper /usr/local/bin/derper
+ENTRYPOINT ["/usr/local/bin/derper"]

@@ -1,0 +1,36 @@
+# syntax=docker/dockerfile:1
+# docker build -f deploy/linux/Dockerfile.coord -t moondrop-coord:local .
+ARG RUST_IMAGE=rust:1-bookworm
+FROM ${RUST_IMAGE} AS builder
+WORKDIR /src
+COPY Cargo.toml Cargo.lock ./
+COPY crates/moondrop-core/ crates/moondrop-core/
+COPY crates/moondrop-coord/ crates/moondrop-coord/
+RUN awk ' \
+      { sub(/\r$/, "") } \
+      /^members[[:space:]]*=[[:space:]]*\[/ { \
+        print "members = [\"crates/moondrop-core\", \"crates/moondrop-coord\"]"; \
+        in_members = ($0 !~ /\]/); \
+        next \
+      } \
+      in_members { if ($0 ~ /\]/) in_members = 0; next } \
+      /^moondrop-(mesh|stream-core|client-core|mobile-ffi|player|terminal|daemon|ui|installer)[[:space:]]*=/ { next } \
+      { print } \
+    ' Cargo.toml > Cargo.toml.linux \
+    && mv Cargo.toml.linux Cargo.toml \
+    && cargo build --release -p moondrop-coord
+
+FROM debian:bookworm-slim
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd --gid 10001 moondrop \
+    && useradd --uid 10001 --gid moondrop --no-create-home --home-dir /var/lib/moondrop --shell /usr/sbin/nologin moondrop \
+    && install -d -m 0700 -o moondrop -g moondrop /var/lib/moondrop \
+    && install -d /etc/moondrop
+COPY --from=builder /src/target/release/moondrop-coord /usr/local/bin/moondrop-coord
+WORKDIR /var/lib/moondrop
+USER moondrop:moondrop
+VOLUME ["/var/lib/moondrop"]
+EXPOSE 29880/tcp
+ENTRYPOINT ["moondrop-coord", "--config", "/etc/moondrop/coord.toml"]
+CMD ["serve"]

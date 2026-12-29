@@ -1,0 +1,40 @@
+# 每台机器一个实例，使用对应域名并与本机 tailscaled 版本一致。
+name: moondrop-derp
+services:
+  derper:
+    build:
+      context: .
+      dockerfile: Dockerfile.derper
+      args:
+        TS_VERSION: "${TS_VERSION:?set TS_VERSION to the installed tailscaled tag}"
+    command:
+      - "-hostname=${DERP_HOST:?set DERP_HOST to this server DNS name}"
+      - "-a=:443"
+      - "-http-port=80"
+      - "-stun=true"
+      - "-stun-port=3478"
+      - "-certmode=letsencrypt"
+      - "-certdir=/var/lib/derper/certs"
+      - "-c=/var/lib/derper/derper.key"
+      - "-verify-clients"
+      - "-socket=/var/run/tailscale/tailscaled.sock"
+    restart: unless-stopped
+    read_only: true
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
+    cap_add: [NET_BIND_SERVICE]
+    ports:
+      - "80:80/tcp"
+      - "443:443/tcp"
+      - "3478:3478/udp"
+    volumes:
+      - derp-data:/var/lib/derper
+      - type: bind
+        source: /var/run/tailscale
+        target: /var/run/tailscale
+        read_only: true
+        bind:
+          create_host_path: false
+
+volumes:
+  derp-data:

@@ -1,0 +1,35 @@
+{
+  "derpMap": {
+    "OmitDefaultRegions": false,
+    "Regions": {
+      "900": {
+        "RegionID": 900,
+        "RegionCode": "mdcn",
+        "RegionName": "国内主 DERP",
+        "Nodes": [
+          {
+            "Name": "900a",
+            "RegionID": 900,
+            "HostName": "derp-cn.example.com",
+            "DERPPort": 443,
+            "STUNPort": 3478
+          }
+        ]
+      },
+      "901": {
+        "RegionID": 901,
+        "RegionCode": "mdos",
+        "RegionName": "国外备 DERP",
+        "Nodes": [
+          {
+            "Name": "901a",
+            "RegionID": 901,
+            "HostName": "derp-os.example.com",
+            "DERPPort": 443,
+            "STUNPort": 3478
+          }
+        ]
+      }
+    }
+  }
+}

@@ -1,0 +1,1627 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index 370059a0dc691499cfb6426f375db631cc81c417..be932e078173a2012db07101540096187ebfbb25 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -85,7 +85,7 @@ sys-locale = "0.3"
+ tauri = "2.11.5"
+ tempfile = "3.27.0"
+ thiserror = "2.0"
+-thunk-rs = { git = "https://github.com/EasyTier/thunk.git", default-features = false }
++thunk-rs = { git = "https://github.com/EasyTier/thunk.git", rev = "cbbeec75a66b7b3cf0824ae890d9d06bcfb9d1f3", default-features = false }
+ tokio = { version = "1.53", default-features = false }
+ tokio-rustls = { version = "0.26", default-features = false }
+ tokio-util = "0.7.19"
+diff --git a/easytier-core/Cargo.toml b/easytier-core/Cargo.toml
+index e408d3ca0bfc44b32376d6bca5aff8ebc2a8dda6..f04294ff3fc37f48ba4e167d4a9d319d46b3dd8a 100644
+--- a/easytier-core/Cargo.toml
++++ b/easytier-core/Cargo.toml
+@@ -18,6 +18,7 @@ crate-type = ["rlib", "cdylib"]
+ wasm-opt = ["-Oz", "--enable-bulk-memory", "--enable-nontrapping-float-to-int"]
+ 
+ [dependencies]
++zeroize = "1"
+ optionize.workspace = true
+ anyhow.workspace = true
+ argon2 = { version = "0.5.3", default-features = false, features = ["alloc"], optional = true }
+diff --git a/easytier-core/src/config/api.rs b/easytier-core/src/config/api.rs
+index dab74911b425a4800115c2aca47838b1ec41276a..df5f0431a97082a41575197433a7de951e7a369a 100644
+--- a/easytier-core/src/config/api.rs
++++ b/easytier-core/src/config/api.rs
+@@ -29,8 +29,8 @@ pub fn network_config_from_toml(config: &TomlConfig) -> NetworkConfig {
+     }
+ 
+     let network_identity = config.get_network_identity();
+-    result.network_name = Some(network_identity.network_name);
+-    result.network_secret = network_identity.network_secret;
++    result.network_name = Some(network_identity.network_name.clone());
++    result.network_secret = network_identity.network_secret.clone();
+ 
+     if let Some(ipv4) = config.get_ipv4() {
+         result.virtual_ipv4 = Some(ipv4.address().to_string());
+diff --git a/easytier-core/src/config/api_input.rs b/easytier-core/src/config/api_input.rs
+index 774b846deff950c0be8475ef446fee0c11809238..4c427b78fa872b3355a21a9a1b1666a2af2c8b5d 100644
+--- a/easytier-core/src/config/api_input.rs
++++ b/easytier-core/src/config/api_input.rs
+@@ -609,7 +609,7 @@ impl NetworkConfigExt for NetworkConfig {
+ 
+         let network_identity = config.get_network_identity();
+         result.network_name = Some(network_identity.network_name.clone());
+-        result.network_secret = network_identity.network_secret;
++        result.network_secret = network_identity.network_secret.clone();
+ 
+         if let Some(ipv4) = config.get_ipv4() {
+             result.virtual_ipv4 = Some(ipv4.address().to_string());
+diff --git a/easytier-core/src/config/mod.rs b/easytier-core/src/config/mod.rs
+index 96d21a17f0d26b5a91bf66aeca47bda14f354a6e..c76ac06cbe561d63fae780c9d538b5ab7abcea07 100644
+--- a/easytier-core/src/config/mod.rs
++++ b/easytier-core/src/config/mod.rs
+@@ -23,13 +23,13 @@ pub(crate) use dhcp::valid_ipv6_subnet;
+ pub use encryption::EncryptionAlgorithm;
+ 
+ pub(crate) const DEFAULT_UDP_STUN_SERVERS: &[&str] = &[
+-    "txt:stun.easytier.cn",
++    "stun.qq.com:3478",
+     "stun.miwifi.com",
+     "stun.chat.bilibili.com",
+     "stun.hitv.com",
+ ];
+ pub(crate) const DEFAULT_TCP_STUN_SERVERS: &[&str] = &[
+-    "txt:stun-tcp.easytier.cn",
++    "stun.nextcloud.com:3478",
+     "stun.hot-chilli.net",
+     "stun.fitauto.ru",
+     "fwa.lifesizecloud.com",
+@@ -38,8 +38,8 @@ pub(crate) const DEFAULT_TCP_STUN_SERVERS: &[&str] = &[
+     "stun.voip.blackberry.com",
+     "stun.radiojar.com",
+ ];
+-pub(crate) const DEFAULT_UDP_V6_STUN_SERVERS: &[&str] = &["txt:stun-v6.easytier.cn"];
+-pub(crate) const DEFAULT_TCP_V6_STUN_SERVERS: &[&str] = &["txt:stun-tcp-v6.easytier.cn"];
++pub(crate) const DEFAULT_UDP_V6_STUN_SERVERS: &[&str] = &["stun.hitv.com:3478"];
++pub(crate) const DEFAULT_TCP_V6_STUN_SERVERS: &[&str] = &["stun.hot-chilli.net:3478"];
+ 
+ pub(crate) fn default_stun_servers(servers: &[&str]) -> Vec<String> {
+     servers.iter().map(ToString::to_string).collect()
+@@ -208,13 +208,27 @@ pub fn validate_derp_config(config: &dyn toml::ConfigLoader) -> anyhow::Result<(
+     Ok(())
+ }
+ 
+-#[derive(Debug, Clone, Serialize, Deserialize)]
++#[derive(Clone, Serialize, Deserialize)]
+ pub struct NetworkIdentity {
+     pub network_name: String,
+     pub network_secret: Option<String>,
+     pub network_secret_digest: Option<NetworkSecretDigest>,
+ }
+ 
++impl std::fmt::Debug for NetworkIdentity {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        f.debug_struct("NetworkIdentity").finish_non_exhaustive()
++    }
++}
++
++impl Drop for NetworkIdentity {
++    fn drop(&mut self) {
++        use zeroize::Zeroize;
++        self.network_secret.zeroize();
++        self.network_secret_digest.zeroize();
++    }
++}
++
+ impl NetworkIdentity {
+     pub fn new(network_name: String, network_secret: String) -> Self {
+         Self {
+@@ -284,7 +298,7 @@ impl From<NetworkIdentity> for NetworkIdentityWithOnlyDigest {
+     fn from(identity: NetworkIdentity) -> Self {
+         Self {
+             network_secret_digest: identity.secret_digest(),
+-            network_name: identity.network_name,
++            network_name: identity.network_name.clone(),
+         }
+     }
+ }
+diff --git a/easytier-core/src/config/toml.rs b/easytier-core/src/config/toml.rs
+index 9442736621c8f5252d78ca77087dc94c5e587ae2..1c0d393376a2cffe000b3f1af376d6f53e2e150e 100644
+--- a/easytier-core/src/config/toml.rs
++++ b/easytier-core/src/config/toml.rs
+@@ -62,7 +62,7 @@ pub use crate::proto::common::{Flags, FlagsPatch};
+ pub use crate::proto::core_config::{DnsConfigRaw as DnsConfig, DnsZoneConfigRaw as DnsZoneConfig};
+ 
+ pub(crate) fn default_instance_name() -> String {
+-    "default".to_owned()
++    "MoonDrop".to_owned()
+ }
+ 
+ #[auto_impl::auto_impl(Box, &)]
+@@ -217,7 +217,7 @@ pub trait LoggingConfigLoader {
+ 
+ use super::NetworkSecretDigest;
+ 
+-#[derive(Debug, Clone, Deserialize, Serialize)]
++#[derive(Clone, Serialize, Deserialize)]
+ pub struct NetworkIdentity {
+     pub network_name: String,
+     pub network_secret: Option<String>,
+@@ -225,11 +225,25 @@ pub struct NetworkIdentity {
+     pub network_secret_digest: Option<NetworkSecretDigest>,
+ }
+ 
++impl std::fmt::Debug for NetworkIdentity {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        f.debug_struct("NetworkIdentity").finish_non_exhaustive()
++    }
++}
++
++impl Drop for NetworkIdentity {
++    fn drop(&mut self) {
++        use zeroize::Zeroize;
++        self.network_secret.zeroize();
++        self.network_secret_digest.zeroize();
++    }
++}
++
+ impl From<super::NetworkIdentity> for NetworkIdentity {
+-    fn from(value: super::NetworkIdentity) -> Self {
++    fn from(mut value: super::NetworkIdentity) -> Self {
+         Self {
+-            network_name: value.network_name,
+-            network_secret: value.network_secret,
++            network_name: std::mem::take(&mut value.network_name),
++            network_secret: value.network_secret.take(),
+             network_secret_digest: value.network_secret_digest,
+         }
+     }
+@@ -246,10 +260,10 @@ impl From<&NetworkIdentity> for super::NetworkIdentity {
+ }
+ 
+ impl From<NetworkIdentity> for super::NetworkIdentity {
+-    fn from(value: NetworkIdentity) -> Self {
++    fn from(mut value: NetworkIdentity) -> Self {
+         Self {
+-            network_name: value.network_name,
+-            network_secret: value.network_secret,
++            network_name: std::mem::take(&mut value.network_name),
++            network_secret: value.network_secret.take(),
+             network_secret_digest: value.network_secret_digest,
+         }
+     }
+@@ -650,7 +664,7 @@ impl TomlConfig {
+             config: Arc::new(Mutex::new(config)),
+         };
+ 
+-        let old_ns = config.get_network_identity();
++        let mut old_ns = config.get_network_identity();
+ 
+         // Detect credential mode: secure_mode enabled + no network_secret in TOML
+         let is_credential = has_network_identity
+@@ -664,11 +678,13 @@ impl TomlConfig {
+                 .is_none_or(|s| s.is_empty());
+ 
+         if is_credential {
+-            config.set_network_identity(NetworkIdentity::new_credential(old_ns.network_name));
++            config.set_network_identity(NetworkIdentity::new_credential(std::mem::take(
++                &mut old_ns.network_name,
++            )));
+         } else {
+             config.set_network_identity(NetworkIdentity::new(
+-                old_ns.network_name,
+-                old_ns.network_secret.unwrap_or_default(),
++                std::mem::take(&mut old_ns.network_name),
++                old_ns.network_secret.take().unwrap_or_default(),
+             ));
+         }
+ 
+diff --git a/easytier-core/src/connectivity/stun/collector.rs b/easytier-core/src/connectivity/stun/collector.rs
+index d715cce903b0069be6f76f7aa15cfb717bcd500b..28b53ca69c481cbbd3ed16eb8cf8ca57da89dd31 100644
+--- a/easytier-core/src/connectivity/stun/collector.rs
++++ b/easytier-core/src/connectivity/stun/collector.rs
+@@ -777,8 +777,8 @@ mod tests {
+     #[test]
+     fn default_tcp_servers_are_separate_by_address_family() {
+         let defaults = StunServerConfig::default();
+-        assert_eq!(defaults.tcp_servers[0], "txt:stun-tcp.easytier.cn");
+-        assert_eq!(defaults.tcp_v6_servers, ["txt:stun-tcp-v6.easytier.cn"]);
++        assert_eq!(defaults.tcp_servers[0], "stun.nextcloud.com:3478");
++        assert_eq!(defaults.tcp_v6_servers, ["stun.hot-chilli.net:3478"]);
+         assert!(!defaults.tcp_servers.contains(&defaults.tcp_v6_servers[0]));
+     }
+ 
+diff --git a/easytier-core/src/instance/config.rs b/easytier-core/src/instance/config.rs
+index 60bce97e12dc97b63ad7d0906b15a0a44904108d..ad5adb881ad08624a59a365eb4f818e9e309e949 100644
+--- a/easytier-core/src/instance/config.rs
++++ b/easytier-core/src/instance/config.rs
+@@ -345,7 +345,8 @@ impl CoreInstanceConfig {
+                 .map(|routes| routes.into_iter().collect::<BTreeSet<_>>()),
+             proxy: ProxyRuntimeConfig {
+                 enable_exit_node: flags.enable_exit_node || host.force_exit_node,
+-                no_tun: flags.no_tun,
++                // A headless host may consume IP frames itself without a socket proxy.
++                no_tun: flags.no_tun && host.proxy_enabled,
+                 forward_by_system: flags.proxy_forward_by_system,
+                 force_smoltcp: host.smoltcp_available
+                     && (flags.use_smoltcp || flags.no_tun || host.requires_smoltcp),
+@@ -417,7 +418,7 @@ impl CoreInstanceConfig {
+                     tcp_v6_servers,
+                 },
+                 endpoint_discovery: ManualEndpointDiscoveryConfig {
+-                    user_agent: format!("easytier/{}", host.easytier_version),
++                    user_agent: format!("MoonDrop/{}", host.easytier_version),
+                     network_name: network_name.clone(),
+                     http_tcp_bind: tcp_bind.clone(),
+                     dns_record_context: socket_context,
+@@ -500,11 +501,11 @@ mod tests {
+         let normalized = CoreInstanceConfig::from_toml(&TomlConfig::default()).unwrap();
+         assert_eq!(
+             normalized.connectivity.stun.tcp_servers[0],
+-            "txt:stun-tcp.easytier.cn"
++            "stun.nextcloud.com:3478"
+         );
+         assert_eq!(
+             normalized.connectivity.stun.tcp_v6_servers,
+-            ["txt:stun-tcp-v6.easytier.cn"]
++            ["stun.hot-chilli.net:3478"]
+         );
+ 
+         let fallback = TomlConfig::new_from_str(
+@@ -558,7 +559,7 @@ tcp_stun_servers = []
+         let normalized = CoreInstanceConfig::from_toml(&ipv6_disabled).unwrap();
+         assert_eq!(
+             normalized.connectivity.stun.tcp_servers[0],
+-            "txt:stun-tcp.easytier.cn"
++            "stun.nextcloud.com:3478"
+         );
+         assert!(normalized.connectivity.stun.tcp_v6_servers.is_empty());
+     }
+diff --git a/easytier-core/src/listener/plan.rs b/easytier-core/src/listener/plan.rs
+index 708104acaa6082c81b341035b3d400889ab997db..d3bc8fe25d5449b809bbe144b1ca99968270be11 100644
+--- a/easytier-core/src/listener/plan.rs
++++ b/easytier-core/src/listener/plan.rs
+@@ -348,7 +348,7 @@ fn should_add_ipv6_shadow_listener(
+         && registry.allows_ipv6_shadow(url)
+         && !is_url_host_ipv6(url)
+         && is_url_host_unspecified(url)
+-        && (url.scheme() != "quic" || !has_explicit_ipv6_listener(listeners, url))
++        && !has_explicit_ipv6_listener(listeners, url)
+ }
+ 
+ fn ipv6_shadow_listener(url: &Url) -> Result<Url, String> {
+@@ -532,6 +532,64 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn listener_plan_skips_ipv6_shadow_for_explicit_tcp_udp_and_quic_listeners() {
++        let moondrop_urls = [
++            "udp://0.0.0.0:11010",
++            "tcp://0.0.0.0:11010",
++            "udp://[::]:11010",
++            "tcp://[::]:11010",
++            "quic://0.0.0.0:11012",
++            "quic://[::]:11012",
++        ]
++        .map(|url| url.parse().unwrap())
++        .to_vec();
++        let plan = plan_listeners(
++            ListenerPlanRequest::new(uuid::Uuid::new_v4(), moondrop_urls, true),
++            &registry(),
++        );
++        assert_eq!(plan.failures, Vec::new());
++        assert_eq!(plan.listeners.len(), 7, "{plan:?}");
++        assert!(plan.listeners.iter().all(|entry| entry.must_succeed));
++        let unique: BTreeSet<_> = plan.listeners.iter().map(|entry| &entry.url).collect();
++        assert_eq!(unique.len(), plan.listeners.len(), "{plan:?}");
++
++        for scheme in ["tcp", "udp", "quic"] {
++            for (urls, expected) in [
++                (
++                    [format!("{scheme}://0.0.0.0:11010"), format!("{scheme}://[::]:11010")],
++                    3,
++                ),
++                (
++                    [format!("{scheme}://[::]:11010"), format!("{scheme}://0.0.0.0:11010")],
++                    3,
++                ),
++                (
++                    [
++                        format!("{scheme}://0.0.0.0:11010/eth0"),
++                        format!("{scheme}://[::]:11010/eth1"),
++                    ],
++                    4,
++                ),
++                (
++                    [format!("{scheme}://0.0.0.0:0"), format!("{scheme}://[::]:0")],
++                    4,
++                ),
++            ] {
++                let urls = urls.into_iter().map(|url| url.parse().unwrap()).collect();
++                let plan = plan_listeners(
++                    ListenerPlanRequest::new(uuid::Uuid::new_v4(), urls, true),
++                    &registry(),
++                );
++                assert_eq!(plan.failures, Vec::new());
++                assert_eq!(plan.listeners.len(), expected, "{scheme}: {plan:?}");
++                if expected == 3 {
++                    assert!(plan.listeners.iter().all(|entry| entry.must_succeed));
++                }
++            }
++        }
++    }
++
+     struct QuicServerProtocol;
+ 
+     #[async_trait::async_trait]
+diff --git a/easytier-core/src/management/full/process_rpc.rs b/easytier-core/src/management/full/process_rpc.rs
+index b1d37d176a20cb2b39c8243d03fdef9e252af8db..c8726dad67d185c521e24f487f5781815d5ed683 100644
+--- a/easytier-core/src/management/full/process_rpc.rs
++++ b/easytier-core/src/management/full/process_rpc.rs
+@@ -749,7 +749,7 @@ where
+             };
+             metas.push(NetworkMeta {
+                 inst_id: Some(instance_id.into()),
+-                network_name: config.get_network_identity().network_name,
++                network_name: config.get_network_identity().network_name.clone(),
+                 config_permission: control.permission.into(),
+                 instance_name: instance.instance_name().to_owned(),
+                 source: config_source_to_rpc(config.get_network_config_source()),
+diff --git a/easytier-core/src/peers/conn/peer_conn.rs b/easytier-core/src/peers/conn/peer_conn.rs
+index 3bb94f2ebbbd2c555361300735fdd2423ab88cc1..ea4eef9a61e957ac7ede4b27fd2556e4a904df24 100644
+--- a/easytier-core/src/peers/conn/peer_conn.rs
++++ b/easytier-core/src/peers/conn/peer_conn.rs
+@@ -48,7 +48,7 @@ use crate::{
+     peers::error::Error,
+     proto::{
+         common::{SecureModeConfig, TunnelInfo},
+-        core_peer::peer::{PeerConnInfo, PeerConnStats},
++        core_peer::peer::{PeerConnInfo, PeerConnOrigin, PeerConnStats},
+         peer_rpc::{
+             HandshakeRequest, PeerConnNoiseMsg1Pb, PeerConnNoiseMsg2Pb, PeerConnNoiseMsg3Pb,
+             PeerConnSessionActionPb, PeerIdentityType, SecureAuthLevel,
+@@ -565,6 +565,18 @@ impl PeerConn {
+         )
+     }
+ 
++    fn proto_origin(&self) -> PeerConnOrigin {
++        match self.origin {
++            PeerConnectionOrigin::Manual => PeerConnOrigin::Manual,
++            PeerConnectionOrigin::Direct => PeerConnOrigin::Direct,
++            PeerConnectionOrigin::Listener => PeerConnOrigin::Listener,
++            PeerConnectionOrigin::TcpHolePunch => PeerConnOrigin::TcpHolePunch,
++            PeerConnectionOrigin::UdpHolePunch => PeerConnOrigin::UdpHolePunch,
++            PeerConnectionOrigin::Attached => PeerConnOrigin::Attached,
++            PeerConnectionOrigin::OverlayRing => PeerConnOrigin::OverlayRing,
++        }
++    }
++
+     fn max_ping_interval(&self) -> Duration {
+         match self.origin {
+             // TCP hole-punched connections need frequent traffic to stay alive.
+@@ -1449,7 +1461,7 @@ impl PeerConn {
+             let network = if self.is_client == Some(true) {
+                 self.context.network_name()
+             } else {
+-                self.get_network_identity().network_name
++                self.get_network_identity().network_name.clone()
+             };
+             self.peer_session_store
+                 .reject_downgrade(&SessionKey::new(network, self.get_peer_id()))?;
+@@ -1587,7 +1599,7 @@ impl PeerConn {
+             let send_digest = self.get_network_identity() == self.context.network_identity();
+             // Same rule as the noise msg2 path: reply with the real name only to a
+             // peer that already declared it, echo from the peer's own name otherwise.
+-            let my_name = self.context.network_identity().network_name;
++            let my_name = self.context.network_identity().network_name.clone();
+             let peer_name = self
+                 .info
+                 .as_ref()
+@@ -1944,6 +1956,7 @@ impl PeerConn {
+                 .as_ref()
+                 .map(|x| x.peer_identity_type as i32)
+                 .unwrap_or(PeerIdentityType::Admin as i32),
++            origin: self.proto_origin() as i32,
+         }
+     }
+ 
+@@ -2477,6 +2490,18 @@ mod tests {
+                 "{origin:?}",
+             );
+             assert_eq!(conn.is_attached(), origin == PeerConnectionOrigin::Attached);
++            assert_eq!(
++                conn.proto_origin(),
++                match origin {
++                    PeerConnectionOrigin::Manual => PeerConnOrigin::Manual,
++                    PeerConnectionOrigin::Direct => PeerConnOrigin::Direct,
++                    PeerConnectionOrigin::Listener => PeerConnOrigin::Listener,
++                    PeerConnectionOrigin::TcpHolePunch => PeerConnOrigin::TcpHolePunch,
++                    PeerConnectionOrigin::UdpHolePunch => PeerConnOrigin::UdpHolePunch,
++                    PeerConnectionOrigin::Attached => PeerConnOrigin::Attached,
++                    PeerConnectionOrigin::OverlayRing => PeerConnOrigin::OverlayRing,
++                }
++            );
+         }
+     }
+ }
+diff --git a/easytier-core/src/peers/context.rs b/easytier-core/src/peers/context.rs
+index e2dcfccc7c153dd55bc9aa626e01e4c8671aa729..da2e63c070df38c441a2cd93fcf34505eb3a2563 100644
+--- a/easytier-core/src/peers/context.rs
++++ b/easytier-core/src/peers/context.rs
+@@ -602,7 +602,7 @@ pub(crate) trait PeerContext: Send + Sync {
+     }
+ 
+     fn network_name(&self) -> String {
+-        self.network_identity().network_name
++        self.network_identity().network_name.clone()
+     }
+ 
+     fn flags(&self) -> Flags {
+diff --git a/easytier-core/src/peers/relay_peer_map.rs b/easytier-core/src/peers/relay_peer_map.rs
+index 6c18ae6ea6f0fce2ef81c0ca5900c754c7940714..fc7cf9951351c88dfabb0c728bae9123bd9d83ec 100644
+--- a/easytier-core/src/peers/relay_peer_map.rs
++++ b/easytier-core/src/peers/relay_peer_map.rs
+@@ -360,7 +360,7 @@ impl RelayPeerMap {
+     pub fn has_session(&self, dst_peer_id: PeerId) -> bool {
+         self.peer_session_store
+             .get(&SessionKey::new(
+-                self.context.network_identity().network_name,
++                self.context.network_identity().network_name.clone(),
+                 dst_peer_id,
+             ))
+             .is_some()
+@@ -1909,7 +1909,7 @@ mod test_utils {
+         #[doc(hidden)]
+         pub(crate) fn has_session_without_touch(&self, dst_peer_id: PeerId) -> bool {
+             self.peer_session_store.contains_valid(&SessionKey::new(
+-                self.context.network_identity().network_name,
++                self.context.network_identity().network_name.clone(),
+                 dst_peer_id,
+             ))
+         }
+diff --git a/easytier-proto/proto/api_instance.proto b/easytier-proto/proto/api_instance.proto
+index 9f4941e3bee316343cee22532808eeb9cca9387e..bd1bfcb9b997793b88d6b9a70101dd00a935cb9c 100644
+--- a/easytier-proto/proto/api_instance.proto
++++ b/easytier-proto/proto/api_instance.proto
+@@ -30,6 +30,17 @@ message PeerConnStats {
+   uint64 latency_us = 5;
+ }
+ 
++enum PeerConnOrigin {
++  PEER_CONN_ORIGIN_UNKNOWN = 0;
++  PEER_CONN_ORIGIN_MANUAL = 1;
++  PEER_CONN_ORIGIN_DIRECT = 2;
++  PEER_CONN_ORIGIN_LISTENER = 3;
++  PEER_CONN_ORIGIN_TCP_HOLE_PUNCH = 4;
++  PEER_CONN_ORIGIN_UDP_HOLE_PUNCH = 5;
++  PEER_CONN_ORIGIN_ATTACHED = 6;
++  PEER_CONN_ORIGIN_OVERLAY_RING = 7;
++}
++
+ message PeerConnInfo {
+   string conn_id = 1;
+   uint32 my_peer_id = 2;
+@@ -46,6 +57,7 @@ message PeerConnInfo {
+   peer_rpc.SecureAuthLevel secure_auth_level = 13;
+   peer_rpc.PeerIdentityType peer_identity_type = 14;
+   PeerConnFecStats fec = 15;
++  PeerConnOrigin origin = 16;
+ }
+ 
+ 
+diff --git a/easytier-proto/proto/core_peer.proto b/easytier-proto/proto/core_peer.proto
+index db2d622380cff9d2c3347c5ffad9d8b03bee08c3..7c562f619d06266010a052f83f58bfe729d1dc9d 100644
+--- a/easytier-proto/proto/core_peer.proto
++++ b/easytier-proto/proto/core_peer.proto
+@@ -15,6 +15,17 @@ message PeerConnStats {
+   uint64 latency_us = 5;
+ }
+ 
++enum PeerConnOrigin {
++  PEER_CONN_ORIGIN_UNKNOWN = 0;
++  PEER_CONN_ORIGIN_MANUAL = 1;
++  PEER_CONN_ORIGIN_DIRECT = 2;
++  PEER_CONN_ORIGIN_LISTENER = 3;
++  PEER_CONN_ORIGIN_TCP_HOLE_PUNCH = 4;
++  PEER_CONN_ORIGIN_UDP_HOLE_PUNCH = 5;
++  PEER_CONN_ORIGIN_ATTACHED = 6;
++  PEER_CONN_ORIGIN_OVERLAY_RING = 7;
++}
++
+ message PeerConnInfo {
+   string conn_id = 1;
+   uint32 my_peer_id = 2;
+@@ -31,6 +42,7 @@ message PeerConnInfo {
+   peer_rpc.SecureAuthLevel secure_auth_level = 13;
+   peer_rpc.PeerIdentityType peer_identity_type = 14;
+   PeerConnFecStats fec = 15;
++  PeerConnOrigin origin = 16;
+ }
+ 
+ 
+diff --git a/easytier-proto/src/api.rs b/easytier-proto/src/api.rs
+index 8b6f2ceef507b93b2ccb1613e2891584a697f9cb..fce71fb1299d9e86da8035353961f4dbf21fb2cc 100644
+--- a/easytier-proto/src/api.rs
++++ b/easytier-proto/src/api.rs
+@@ -131,6 +131,7 @@ pub mod instance {
+                 noise_remote_static_pubkey: value.noise_remote_static_pubkey,
+                 secure_auth_level: value.secure_auth_level,
+                 peer_identity_type: value.peer_identity_type,
++                origin: value.origin,
+             }
+         }
+     }
+diff --git a/easytier/Cargo.toml b/easytier/Cargo.toml
+index efa04708bff340223ecd2ceb7dede6f049db8ff0..dcd47f001279467f8f8f3c537a5794756788bc0d 100644
+--- a/easytier/Cargo.toml
++++ b/easytier/Cargo.toml
+@@ -1,7 +1,6 @@
+ [package]
+ name = "easytier"
+ description = "A full meshed p2p VPN, connecting all your devices in one network with one command."
+-homepage = "https://github.com/EasyTier/EasyTier"
+ repository = "https://github.com/EasyTier/EasyTier"
+ version = "2.7.2"
+ edition.workspace = true
+@@ -206,7 +205,7 @@ rust-i18n.workspace = true
+ sys-locale.workspace = true
+ 
+ 
+-service-manager = { git = "https://github.com/EasyTier/service-manager-rs.git", branch = "main" }
++service-manager = { git = "https://github.com/EasyTier/service-manager-rs.git", rev = "5eb28f7a686858eea4f4933534ed989d3b71dc2a" }
+ 
+ kcp-sys = { git = "https://github.com/EasyTier/kcp-sys", rev = "a83d0952c4b0e9ebf64264f1ea50342141dd71ce", optional = true }
+ 
+@@ -242,7 +241,7 @@ machine-uid = "0.6.0"
+ netlink-sys = { version = "0.9.0", optional = true }
+ zbus = { version = "5.19.0", default-features = false, features = ["tokio", "blocking-api"], optional = true }
+ [target.'cfg(all(windows, any(target_arch = "x86_64", target_arch = "x86")))'.dependencies]
+-windivert = { git = "https://github.com/EasyTier/windivert-rust.git", rev = "3279353956cfe53408d6085f6caf3909a4253582", features = [
++windivert = { git = "https://github.com/EasyTier/windivert-rust.git", rev = "3279353956cfe53408d6085f6caf3909a4253582", optional = true, features = [
+     "static",
+ ] }
+ 
+@@ -251,7 +250,6 @@ windows = { workspace = true, features = [
+     "Win32_Foundation",
+     "Win32_NetworkManagement_IpHelper",
+     "Win32_NetworkManagement_Ndis",
+-    "Win32_NetworkManagement_WindowsFirewall",
+     "Win32_Networking",
+     "Win32_System_Com",
+     "Win32_System_Diagnostics",
+@@ -295,7 +293,7 @@ resolv-conf = { version = "0.7.6", optional = true }
+ cfg_aliases = "0.2.2"
+ globwalk = "0.9.1"
+ regex = "1"
+-thunk-rs = { workspace = true, features = [
++thunk-rs = { workspace = true, optional = true, features = [
+     "win7",
+ ] }
+ 
+@@ -370,7 +368,7 @@ full = [
+     "extended-services",
+     "tcp-hole-punch",
+ ]
+-cli = ["management", "dep:tabled", "dep:humansize", "dep:terminal_size", "dep:unicode-width", "dep:sha2"]
++cli = ["dep:thunk-rs", "management", "dep:tabled", "dep:humansize", "dep:terminal_size", "dep:unicode-width", "dep:sha2"]
+ wireguard = ["vpn-portal", "dep:boringtun", "dep:hkdf", "dep:sha2", "ring-crypto", "easytier-proto/wireguard"]
+ quic = ["wrapped-transport", "easytier-core/proxy-packet", "dep:quinn", "dep:quinn-proto", "dep:seahash", "dep:rustls", "easytier-proto/quic"]
+ kcp = ["wrapped-transport", "easytier-core/proxy-packet", "dep:kcp-sys"]
+@@ -419,6 +417,7 @@ magic-dns = [
+     "easytier-proto/magic-dns",
+ ]
+ faketcp = [
++    "dep:windivert",
+     "dep:flume",
+     "dep:pnet_datalink",
+     "dep:smoltcp",
+diff --git a/easytier/build/main.rs b/easytier/build/main.rs
+index 0cc35a26e30163005ec4f235381bd6bc05d48381..b471c00face0caef5b7d61317746975d086a7aba 100644
+--- a/easytier/build/main.rs
++++ b/easytier/build/main.rs
+@@ -1,10 +1,11 @@
+ use cfg_aliases::cfg_aliases;
++#[cfg(feature = "cli")]
+ use std::env;
+ 
+-#[cfg(target_os = "windows")]
++#[cfg(all(target_os = "windows", feature = "cli"))]
+ struct WindowsBuild {}
+ 
+-#[cfg(target_os = "windows")]
++#[cfg(all(target_os = "windows", feature = "cli"))]
+ impl WindowsBuild {
+     pub fn check_for_win() {
+         // add third_party dir to link search path
+@@ -114,14 +115,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
+         }
+     }
+ 
++    #[cfg(feature = "cli")]
+     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
++    #[cfg(feature = "cli")]
+     let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
+     // enable thunk-rs when target os is windows and arch is x86_64 or i686
++    #[cfg(feature = "cli")]
+     if target_os == "windows" && (target_arch == "x86" || target_arch == "x86_64") {
+         thunk::thunk();
+     }
+ 
+-    #[cfg(target_os = "windows")]
++    #[cfg(all(target_os = "windows", feature = "cli"))]
+     WindowsBuild::check_for_win();
+ 
+     check_locale();
+diff --git a/easytier/src/arch/windows.rs b/easytier/src/arch/windows.rs
+index 2fb4e1db6b0d589168d504250559648744984f09..d00d4777e2399e44763afd986187f4e15bec6592 100644
+--- a/easytier/src/arch/windows.rs
++++ b/easytier/src/arch/windows.rs
+@@ -1,26 +1,15 @@
+-use std::{io, mem::ManuallyDrop, net::SocketAddr, os::windows::io::AsRawSocket};
++use std::{io, net::SocketAddr, os::windows::io::AsRawSocket};
+ 
+-use anyhow::Context;
+ use network_interface::NetworkInterfaceConfig;
+ use windows::{
+     Win32::{
+-        Foundation::{ERROR_FILE_NOT_FOUND, FALSE},
+-        NetworkManagement::WindowsFirewall::{
+-            INetFwPolicy2, INetFwRule, NET_FW_ACTION_ALLOW, NET_FW_PROFILE2_DOMAIN,
+-            NET_FW_PROFILE2_PRIVATE, NET_FW_PROFILE2_PUBLIC, NET_FW_RULE_DIR_IN,
+-            NET_FW_RULE_DIR_OUT,
+-        },
++        Foundation::FALSE,
+         Networking::WinSock::{
+             IP_UNICAST_IF, IPPROTO_IP, IPPROTO_IPV6, IPV6_UNICAST_IF, SIO_UDP_CONNRESET, SOCKET,
+             SOCKET_ERROR, WSAGetLastError, WSAIoctl, htonl, setsockopt,
+         },
+-        System::Com::{
+-            CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
+-        },
+-        System::Ole::{SafeArrayCreateVector, SafeArrayPutElement},
+-        System::Variant::{VARENUM, VARIANT, VT_ARRAY, VT_BSTR, VT_VARIANT},
+     },
+-    core::{BOOL, BSTR},
++    core::BOOL,
+ };
+ 
+ mod tun_name;
+@@ -158,477 +147,3 @@ pub fn setup_socket_for_win<S: AsRawSocket>(
+ 
+     Ok(())
+ }
+-
+-struct ComInitializer;
+-
+-impl ComInitializer {
+-    fn new() -> windows::core::Result<Self> {
+-        unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).ok()? };
+-        Ok(Self)
+-    }
+-}
+-
+-impl Drop for ComInitializer {
+-    fn drop(&mut self) {
+-        unsafe {
+-            CoUninitialize();
+-        }
+-    }
+-}
+-
+-pub fn do_add_self_to_firewall_allowlist(inbound: bool) -> anyhow::Result<()> {
+-    let _com = ComInitializer::new()?;
+-    // Create firewall policy instance
+-    let policy: INetFwPolicy2 = unsafe {
+-        CoCreateInstance(
+-            &windows::Win32::NetworkManagement::WindowsFirewall::NetFwPolicy2,
+-            None,
+-            CLSCTX_ALL,
+-        )
+-    }?;
+-
+-    // Create firewall rule instance
+-    let rule: INetFwRule = unsafe {
+-        CoCreateInstance(
+-            &windows::Win32::NetworkManagement::WindowsFirewall::NetFwRule,
+-            None,
+-            CLSCTX_ALL,
+-        )
+-    }?;
+-
+-    // Set rule properties
+-    let exe_path = std::env::current_exe()
+-        .with_context(|| "Failed to get current executable path when adding firewall rule")?
+-        .to_string_lossy()
+-        .replace(r"\\?\", "");
+-
+-    let name = BSTR::from(format!(
+-        "EasyTier {} ({})",
+-        exe_path,
+-        if inbound { "Inbound" } else { "Outbound" }
+-    ));
+-    let desc = BSTR::from("Allow EasyTier to do subnet proxy and kcp proxy");
+-    let app_path = BSTR::from(&exe_path);
+-
+-    unsafe {
+-        rule.SetName(&name)?;
+-        rule.SetDescription(&desc)?;
+-        rule.SetApplicationName(&app_path)?;
+-        rule.SetAction(NET_FW_ACTION_ALLOW)?;
+-        if inbound {
+-            rule.SetDirection(NET_FW_RULE_DIR_IN)?; // Allow inbound connections
+-        } else {
+-            rule.SetDirection(NET_FW_RULE_DIR_OUT)?; // Allow outbound connections
+-        }
+-        rule.SetEnabled(windows::Win32::Foundation::VARIANT_TRUE)?;
+-        rule.SetProfiles(
+-            NET_FW_PROFILE2_PRIVATE.0 | NET_FW_PROFILE2_PUBLIC.0 | NET_FW_PROFILE2_DOMAIN.0,
+-        )?;
+-        rule.SetGrouping(&BSTR::from("EasyTier"))?;
+-
+-        // Get rule collection and add new rule
+-        let rules = policy.Rules()?;
+-        rules.Remove(&name)?; // Remove existing rule with same name first
+-        rules.Add(&rule)?;
+-    }
+-
+-    Ok(())
+-}
+-
+-pub fn add_self_to_firewall_allowlist() -> anyhow::Result<()> {
+-    do_add_self_to_firewall_allowlist(true)?;
+-    do_add_self_to_firewall_allowlist(false)?;
+-    Ok(())
+-}
+-
+-/// Add firewall rules for specified network interface to allow all traffic
+-pub fn add_interface_to_firewall_allowlist(interface_name: &str) -> anyhow::Result<()> {
+-    let _com = ComInitializer::new()?;
+-
+-    // Create firewall policy instance
+-    let policy: INetFwPolicy2 = unsafe {
+-        CoCreateInstance(
+-            &windows::Win32::NetworkManagement::WindowsFirewall::NetFwPolicy2,
+-            None,
+-            CLSCTX_ALL,
+-        )
+-    }?;
+-
+-    tracing::info!(
+-        "Adding comprehensive firewall rules for interface: {}",
+-        interface_name
+-    );
+-
+-    // Create rules for each protocol type
+-    add_protocol_firewall_rules(&policy, interface_name, "TCP", Some(6))?; // TCP protocol number 6
+-    tracing::debug!("Added TCP firewall rules for interface: {}", interface_name);
+-
+-    add_protocol_firewall_rules(&policy, interface_name, "UDP", Some(17))?; // UDP protocol number 17
+-    tracing::debug!("Added UDP firewall rules for interface: {}", interface_name);
+-
+-    add_protocol_firewall_rules(&policy, interface_name, "ICMP", Some(1))?; // ICMP protocol number 1
+-    tracing::debug!(
+-        "Added ICMP firewall rules for interface: {}",
+-        interface_name
+-    );
+-
+-    // Add fallback rules for all protocols
+-    add_protocol_firewall_rules(&policy, interface_name, "ALL", None)?;
+-    tracing::debug!(
+-        "Added fallback all-protocols rules for interface: {}",
+-        interface_name
+-    );
+-
+-    tracing::info!(
+-        "Successfully created all firewall rules for interface: {}",
+-        interface_name
+-    );
+-
+-    Ok(())
+-}
+-
+-/// Add firewall rules for a specific protocol
+-fn add_protocol_firewall_rules(
+-    policy: &INetFwPolicy2,
+-    interface_name: &str,
+-    protocol_name: &str,
+-    protocol_number: Option<i32>,
+-) -> anyhow::Result<()> {
+-    // Create rules for both inbound and outbound traffic
+-    for (is_inbound, direction_name) in [(true, "Inbound"), (false, "Outbound")] {
+-        // Create firewall rule instance
+-        let rule: INetFwRule = unsafe {
+-            CoCreateInstance(
+-                &windows::Win32::NetworkManagement::WindowsFirewall::NetFwRule,
+-                None,
+-                CLSCTX_ALL,
+-            )
+-        }?;
+-
+-        let rule_name = format!(
+-            "EasyTier {} - {} Protocol ({})",
+-            interface_name, protocol_name, direction_name
+-        );
+-        let description = format!(
+-            "Allow {} traffic on EasyTier interface {}",
+-            protocol_name, interface_name
+-        );
+-
+-        let name_bstr = BSTR::from(&rule_name);
+-        let desc_bstr = BSTR::from(&description);
+-
+-        unsafe {
+-            rule.SetName(&name_bstr)?;
+-            rule.SetDescription(&desc_bstr)?;
+-            if let Some(protocol_number) = protocol_number {
+-                rule.SetProtocol(protocol_number)?;
+-            }
+-            rule.SetAction(NET_FW_ACTION_ALLOW)?;
+-
+-            if is_inbound {
+-                rule.SetDirection(NET_FW_RULE_DIR_IN)?;
+-            } else {
+-                rule.SetDirection(NET_FW_RULE_DIR_OUT)?;
+-            }
+-
+-            rule.SetEnabled(windows::Win32::Foundation::VARIANT_TRUE)?;
+-            rule.SetProfiles(
+-                NET_FW_PROFILE2_PRIVATE.0 | NET_FW_PROFILE2_PUBLIC.0 | NET_FW_PROFILE2_DOMAIN.0,
+-            )?;
+-            rule.SetGrouping(&BSTR::from("EasyTier"))?;
+-
+-            // Set the interface for this rule to apply to the specific network interface
+-            // According to Microsoft docs, interfaces should be represented by their friendly name
+-            // We need to create a SAFEARRAY of VARIANT strings containing the interface name
+-            let interface_bstr = BSTR::from(interface_name);
+-
+-            // Create a SAFEARRAY containing one interface name
+-            let interface_array = SafeArrayCreateVector(VT_VARIANT, 0, 1);
+-            if interface_array.is_null() {
+-                return Err(anyhow::anyhow!("Failed to create SAFEARRAY"));
+-            }
+-
+-            let index = 0i32;
+-            let mut variant_interface = VARIANT::default();
+-            (*variant_interface.Anonymous.Anonymous).vt = VT_BSTR;
+-            (*variant_interface.Anonymous.Anonymous).Anonymous.bstrVal =
+-                ManuallyDrop::new(interface_bstr);
+-
+-            SafeArrayPutElement(
+-                interface_array,
+-                &index as *const _,
+-                &variant_interface as *const _ as *const std::ffi::c_void,
+-            )?;
+-
+-            // Create the VARIANT that contains the SAFEARRAY
+-            let mut interface_variant = VARIANT::default();
+-            (*interface_variant.Anonymous.Anonymous).vt = VARENUM(VT_ARRAY.0 | VT_VARIANT.0);
+-            (*interface_variant.Anonymous.Anonymous).Anonymous.parray = interface_array;
+-
+-            rule.SetInterfaces(&interface_variant)?;
+-
+-            // Get rule collection and add new rule
+-            let rules = policy.Rules()?;
+-            rules.Remove(&name_bstr)?; // Remove existing rule with same name first
+-            rules.Add(&rule)?;
+-        }
+-    }
+-
+-    Ok(())
+-}
+-
+-/// Remove firewall rules for specified interface
+-pub fn remove_interface_firewall_rules(interface_name: &str) -> anyhow::Result<()> {
+-    let _com = ComInitializer::new()?;
+-
+-    let policy: INetFwPolicy2 = unsafe {
+-        CoCreateInstance(
+-            &windows::Win32::NetworkManagement::WindowsFirewall::NetFwPolicy2,
+-            None,
+-            CLSCTX_ALL,
+-        )
+-    }?;
+-
+-    let rules = unsafe { policy.Rules()? };
+-    let mut failures = Vec::new();
+-
+-    for protocol_name in ["TCP", "UDP", "ICMP", "ALL"] {
+-        for direction in ["Inbound", "Outbound"] {
+-            let rule_name = format!(
+-                "EasyTier {} - {} Protocol ({})",
+-                interface_name, protocol_name, direction
+-            );
+-            let name_bstr = BSTR::from(&rule_name);
+-            // Removing a missing rule succeeds. Keep trying the remaining
+-            // rules on failure, but report failures to the caller.
+-            if let Err(error) = unsafe { rules.Remove(&name_bstr) } {
+-                failures.push(format!("{rule_name}: {error}"));
+-            }
+-        }
+-    }
+-
+-    anyhow::ensure!(
+-        failures.is_empty(),
+-        "failed to remove firewall rules: {}",
+-        failures.join("; ")
+-    );
+-    Ok(())
+-}
+-
+-/// List EasyTier firewall rules for specified interface (for debugging)
+-#[allow(dead_code)]
+-pub fn list_interface_firewall_rules(interface_name: &str) -> anyhow::Result<Vec<String>> {
+-    let _com = ComInitializer::new()?;
+-
+-    let policy: INetFwPolicy2 = unsafe {
+-        CoCreateInstance(
+-            &windows::Win32::NetworkManagement::WindowsFirewall::NetFwPolicy2,
+-            None,
+-            CLSCTX_ALL,
+-        )
+-    }?;
+-
+-    let rules = unsafe { policy.Rules()? };
+-    let mut found_rules = Vec::new();
+-
+-    // Check protocol-specific and all-protocol rules
+-    for protocol_name in ["TCP", "UDP", "ICMP", "ALL"] {
+-        for direction in ["Inbound", "Outbound"] {
+-            let rule_name = format!(
+-                "EasyTier {} - {} Protocol ({})",
+-                interface_name, protocol_name, direction
+-            );
+-            if check_rule_exists(&rules, &rule_name)? {
+-                found_rules.push(rule_name);
+-            }
+-        }
+-    }
+-
+-    Ok(found_rules)
+-}
+-
+-/// Check if a firewall rule with specified name exists
+-fn check_rule_exists(
+-    rules: &windows::Win32::NetworkManagement::WindowsFirewall::INetFwRules,
+-    rule_name: &str,
+-) -> anyhow::Result<bool> {
+-    let name_bstr = BSTR::from(rule_name);
+-    unsafe {
+-        match rules.Item(&name_bstr) {
+-            Ok(_) => Ok(true),
+-            Err(error) if error.code() == ERROR_FILE_NOT_FOUND.to_hresult() => Ok(false),
+-            Err(error) => {
+-                Err(error).with_context(|| format!("failed to inspect firewall rule {rule_name}"))
+-            }
+-        }
+-    }
+-}
+-
+-#[cfg(test)]
+-mod tests {
+-    use super::*;
+-
+-    #[test]
+-    fn test_add_self_to_firewall_allowlist() {
+-        let res = add_self_to_firewall_allowlist();
+-        assert!(res.is_ok());
+-    }
+-
+-    #[cfg(feature = "tun")]
+-    #[tokio::test]
+-    #[ignore = "requires Administrator privileges and wintun.dll"]
+-    async fn test_interface_firewall_rules() {
+-        use crate::{
+-            common::netns::NetNS,
+-            instance::virtual_nic::{VirtualNic, VirtualNicConfig},
+-        };
+-        use windows::Win32::System::Ole::{
+-            SafeArrayGetElement, SafeArrayGetLBound, SafeArrayGetUBound,
+-        };
+-
+-        let test_interface = "et_test_firewall";
+-        let mut nic = VirtualNic::new(VirtualNicConfig::new(
+-            test_interface.to_owned(),
+-            1500,
+-            NetNS::new(None),
+-        ));
+-        let _tunnel = nic.create_dev().await.unwrap();
+-        guarden::defer! {
+-            remove_interface_firewall_rules(test_interface).unwrap();
+-        }
+-
+-        // Removing missing rules is successful, including on repeated cleanup.
+-        remove_interface_firewall_rules(test_interface).unwrap();
+-        remove_interface_firewall_rules(test_interface).unwrap();
+-
+-        // Add firewall rules
+-        let add_result = add_interface_to_firewall_allowlist(test_interface);
+-        assert!(
+-            add_result.is_ok(),
+-            "Failed to add interface firewall rules: {:?}",
+-            add_result
+-        );
+-
+-        println!(
+-            "✓ Added comprehensive firewall rules for interface: {}",
+-            test_interface
+-        );
+-
+-        // Verify rules were created
+-        let rules = list_interface_firewall_rules(test_interface).unwrap();
+-        assert_eq!(rules.len(), 8);
+-        println!("Created {} firewall rules:", rules.len());
+-        for rule in &rules {
+-            println!("  - {}", rule);
+-        }
+-
+-        // Verify required protocol rules are all created
+-        let expected_protocols = [("TCP", 6), ("UDP", 17), ("ICMP", 1), ("ALL", 256)];
+-        let expected_directions = [
+-            ("Inbound", NET_FW_RULE_DIR_IN),
+-            ("Outbound", NET_FW_RULE_DIR_OUT),
+-        ];
+-        let _com = ComInitializer::new().unwrap();
+-        let policy: INetFwPolicy2 = unsafe {
+-            CoCreateInstance(
+-                &windows::Win32::NetworkManagement::WindowsFirewall::NetFwPolicy2,
+-                None,
+-                CLSCTX_ALL,
+-            )
+-            .unwrap()
+-        };
+-        let collection = unsafe { policy.Rules().unwrap() };
+-
+-        for (protocol, number) in expected_protocols {
+-            for (direction, value) in expected_directions {
+-                let rule_name = format!(
+-                    "EasyTier {} - {} Protocol ({})",
+-                    test_interface, protocol, direction
+-                );
+-                assert!(
+-                    rules.contains(&rule_name),
+-                    "Missing required rule: {}",
+-                    rule_name
+-                );
+-                unsafe {
+-                    let rule = collection.Item(&BSTR::from(&rule_name)).unwrap();
+-                    assert_eq!(rule.Protocol().unwrap(), number);
+-                    assert_eq!(rule.Direction().unwrap(), value);
+-                    assert_eq!(rule.Action().unwrap(), NET_FW_ACTION_ALLOW);
+-                    assert_eq!(
+-                        rule.Enabled().unwrap(),
+-                        windows::Win32::Foundation::VARIANT_TRUE
+-                    );
+-                    assert_eq!(rule.Profiles().unwrap(), 7);
+-                    assert!(rule.ApplicationName().unwrap().is_empty());
+-                    assert_eq!(rule.LocalAddresses().unwrap().to_string(), "*");
+-                    assert_eq!(rule.RemoteAddresses().unwrap().to_string(), "*");
+-                    let interfaces = rule.Interfaces().unwrap();
+-                    assert_eq!(
+-                        interfaces.Anonymous.Anonymous.vt,
+-                        VARENUM(VT_ARRAY.0 | VT_VARIANT.0)
+-                    );
+-                    let array = interfaces.Anonymous.Anonymous.Anonymous.parray;
+-                    let index = SafeArrayGetLBound(array, 1).unwrap();
+-                    assert_eq!(SafeArrayGetUBound(array, 1).unwrap(), index);
+-                    let mut interface = VARIANT::default();
+-                    SafeArrayGetElement(array, &index, &mut interface as *mut _ as *mut _).unwrap();
+-                    assert_eq!(interface.Anonymous.Anonymous.vt, VT_BSTR);
+-                    assert_eq!(
+-                        interface.Anonymous.Anonymous.Anonymous.bstrVal.to_string(),
+-                        test_interface
+-                    );
+-                }
+-            }
+-        }
+-
+-        println!("✓ All eight protocol rules and their properties are correct");
+-
+-        // Repeated starts retain the same rule names.
+-        add_interface_to_firewall_allowlist(test_interface).unwrap();
+-        assert_eq!(
+-            list_interface_firewall_rules(test_interface).unwrap(),
+-            rules
+-        );
+-
+-        // Remove firewall rules
+-        let remove_result = remove_interface_firewall_rules(test_interface);
+-        assert!(
+-            remove_result.is_ok(),
+-            "Failed to remove interface firewall rules: {:?}",
+-            remove_result
+-        );
+-
+-        // Verify rules were removed
+-        let remaining_rules = list_interface_firewall_rules(test_interface).unwrap();
+-        assert!(
+-            remaining_rules.is_empty(),
+-            "Some rules were not removed: {:?}",
+-            remaining_rules
+-        );
+-
+-        println!(
+-            "✓ Successfully removed all firewall rules for interface: {}",
+-            test_interface
+-        );
+-    }
+-
+-    #[test]
+-    #[ignore = "requires a non-administrator token and preinstalled interface rules"]
+-    fn firewall_permission_failures_are_reported() {
+-        let interface = std::env::var("EASYTIER_TEST_FIREWALL_INTERFACE").unwrap();
+-        assert!(interface.starts_with("et_test_"));
+-        let before = list_interface_firewall_rules(&interface).unwrap();
+-        assert!(
+-            !before.is_empty(),
+-            "an administrator must install test rules first"
+-        );
+-
+-        assert!(add_interface_to_firewall_allowlist(&interface).is_err());
+-        let error = remove_interface_firewall_rules(&interface).unwrap_err();
+-        for name in &before {
+-            assert!(error.to_string().contains(name));
+-        }
+-        assert_eq!(list_interface_firewall_rules(&interface).unwrap(), before);
+-    }
+-}
+diff --git a/easytier/src/arch/windows/tun_name.rs b/easytier/src/arch/windows/tun_name.rs
+index 29d2cb26422dace027189df758c0d0c7b206251c..af9eeecb4577cf490afadd71168b5e6604eb8b0c 100644
+--- a/easytier/src/arch/windows/tun_name.rs
++++ b/easytier/src/arch/windows/tun_name.rs
+@@ -20,7 +20,7 @@ use winreg::{RegKey, enums::HKEY_LOCAL_MACHINE};
+ 
+ fn reserve_name(name: &str) -> anyhow::Result<Option<OwnedHandle>> {
+     let identity = uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_URL, name.to_lowercase().as_bytes());
+-    let object_name = HSTRING::from(format!("Global\\EasyTier.TunName.{identity}"));
++    let object_name = HSTRING::from(format!("Global\\MoonDrop.TunName.{identity}"));
+     // Reserve the name by the object's lifetime, without thread ownership or
+     // waiting. Windows also closes the handle if the process is terminated.
+     let (handle, existed) = unsafe {
+@@ -53,7 +53,7 @@ fn reserve_name(name: &str) -> anyhow::Result<Option<OwnedHandle>> {
+ }
+ 
+ pub(crate) fn tun_device_guid(name: &str) -> uuid::Uuid {
+-    let identity = format!("https://easytier.rs/wintun/{}", name.to_lowercase());
++    let identity = format!("urn:moondrop:wintun:{}", name.to_lowercase());
+     uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_URL, identity.as_bytes())
+ }
+ 
+@@ -67,7 +67,7 @@ fn interface_name_conflicts(name: &str) -> anyhow::Result<bool> {
+     let expected_guid = format!("{{{}}}", tun_device_guid(name));
+     for guid in network.enum_keys() {
+         let guid = guid?;
+-        // The caller holds the name reservation, so another EasyTier instance
++        // The caller holds the name reservation, so another MoonDrop instance
+         // cannot use this identity. Let rust-tun reopen or recreate it even if
+         // Windows retained an incomplete Connection key.
+         if guid.eq_ignore_ascii_case(&expected_guid) {
+@@ -116,11 +116,14 @@ pub(crate) fn reserve_tun_name(requested: &str) -> anyhow::Result<(String, Owned
+     if !requested.is_empty() {
+         let handle = reserve_name(requested)?
+             .ok_or_else(|| anyhow::anyhow!("TUN name {requested} is already in use"))?;
++        if interface_name_conflicts(requested)? {
++            anyhow::bail!("TUN name {requested} is already in use");
++        }
+         return Ok((requested.to_owned(), handle));
+     }
+ 
+     for index in 1..=u32::MAX {
+-        let name = format!("et_{index}");
++        let name = format!("MoonDrop_{index}");
+         let Some(handle) = reserve_name(&name)? else {
+             continue;
+         };
+@@ -164,7 +167,12 @@ mod tests {
+                 .map(|thread| thread.join().unwrap())
+                 .collect::<Vec<_>>()
+         });
+-        reservations.sort_by_key(|(name, _)| name[3..].parse::<u32>().unwrap());
++        reservations.sort_by_key(|(name, _)| {
++            name.strip_prefix("MoonDrop_")
++                .unwrap()
++                .parse::<u32>()
++                .unwrap()
++        });
+         assert!(
+             reservations
+                 .windows(2)
+diff --git a/easytier/src/common/global_ctx.rs b/easytier/src/common/global_ctx.rs
+index 75ac9f8125efe10b9217349aa8d8a690f5190cf2..ba7828dc7e9e1b4a2bec717bffe1fcdf4a4430a6 100644
+--- a/easytier/src/common/global_ctx.rs
++++ b/easytier/src/common/global_ctx.rs
+@@ -308,7 +308,7 @@ impl GlobalCtx {
+     }
+ 
+     pub fn get_network_name(&self) -> String {
+-        self.get_network_identity().network_name
++        self.get_network_identity().network_name.clone()
+     }
+ 
+     pub fn get_hostname(&self) -> String {
+diff --git a/easytier/src/common/log/file.rs b/easytier/src/common/log/file.rs
+index fadc2f144a607db754e4767e1906303fa088b40a..bcdd7196e4a56d84d02df676784ada013db556ac 100644
+--- a/easytier/src/common/log/file.rs
++++ b/easytier/src/common/log/file.rs
+@@ -60,7 +60,7 @@ impl FileSink {
+         }
+ 
+         let dir = config.dir.as_deref().unwrap_or(".");
+-        let file = config.file.as_deref().unwrap_or("easytier.log");
++        let file = config.file.as_deref().unwrap_or("moondrop-mesh.log");
+         let path = std::path::Path::new(dir).join(file);
+         let file_appender = RollingFileAppenderBase::builder()
+             .filename(path.to_string_lossy().into_owned())
+diff --git a/easytier/src/common/upnp.rs b/easytier/src/common/upnp.rs
+index 021a0a6d5539a338dd985efc04fe04f0b7af3b56..a0012312c8d339b94253def4f72de07b90993e78 100644
+--- a/easytier/src/common/upnp.rs
++++ b/easytier/src/common/upnp.rs
+@@ -23,7 +23,7 @@ const UPNP_SEARCH_TIMEOUT: Duration = Duration::from_secs(1);
+ const UPNP_SEARCH_RESPONSE_TIMEOUT: Duration = Duration::from_millis(300);
+ const NAT_PMP_RESPONSE_TIMEOUT: Duration = Duration::from_secs(1);
+ const UPNP_LEASE_DURATION_SECS: u32 = 300;
+-const UPNP_DESCRIPTION: &str = "EasyTier udp hole punch";
++const UPNP_DESCRIPTION: &str = "MoonDrop UDP";
+ 
+ /// IPv4 default gateway of the calling thread's network namespace.
+ fn default_gateway() -> anyhow::Result<Ipv4Addr> {
+diff --git a/easytier/src/core.rs b/easytier/src/core.rs
+index 6f5ff2bf220c429780684d9d9635abdefb23b402..19eaae6d23a337e553db25bb08e5ebb56b508211 100644
+--- a/easytier/src/core.rs
++++ b/easytier/src/core.rs
+@@ -753,7 +753,7 @@ impl NetworkOptions {
+             cfg.set_network_identity(NetworkIdentity::new_credential(network_name));
+         } else if let Some(network_secret) = &self.network_secret {
+             cfg.set_network_identity(NetworkIdentity::new(network_name, network_secret.clone()));
+-        } else if let Some(network_secret) = old_ns.network_secret {
++        } else if let Some(network_secret) = old_ns.network_secret.clone() {
+             cfg.set_network_identity(NetworkIdentity::new(network_name, network_secret));
+         } else {
+             cfg.set_network_identity(NetworkIdentity::new_credential(network_name));
+diff --git a/easytier/src/instance/config.rs b/easytier/src/instance/config.rs
+index 9af5e72e4509235b1be3a27150cb7abf0b1e1e32..63c057c785d11cd3ddd8e7a39128bdd9a0acf353 100644
+--- a/easytier/src/instance/config.rs
++++ b/easytier/src/instance/config.rs
+@@ -61,7 +61,7 @@ pub(crate) fn runtime_core_host_config() -> CoreInstanceHostConfig {
+         magic_dns_enabled: cfg!(feature = "magic-dns"),
+         kcp_enabled: cfg!(feature = "kcp"),
+         quic_enabled: cfg!(feature = "quic"),
+-        udp_broadcast_enabled: cfg!(all(target_os = "windows", feature = "tun")),
++        udp_broadcast_enabled: false,
+         upnp_enabled: cfg!(feature = "upnp"),
+         tcp_hole_punching_enabled: cfg!(feature = "tcp-hole-punch"),
+         ignore_unsupported_config: false,
+diff --git a/easytier/src/instance/factory.rs b/easytier/src/instance/factory.rs
+index dfd5cd316278a7cc1cfdb66ecff04f10bfcdd94b..d361818dffd2dd1852da8c655596ca37bc176b4b 100644
+--- a/easytier/src/instance/factory.rs
++++ b/easytier/src/instance/factory.rs
+@@ -57,6 +57,22 @@ pub fn create_native_instance(config: TomlConfig) -> anyhow::Result<Arc<NativeCo
+     NativeInstanceFactory::new(CoreProcessRuntime::new()).create(config, ())
+ }
+ 
++/// In-process host IP seam for headless adapters. Never reads a real TUN.
++#[cfg(all(feature = "tun", not(mobile)))]
++pub fn headless_packets(
++    instance: &NativeCoreInstance,
++) -> Option<tokio::sync::broadcast::Receiver<Vec<u8>>> {
++    instance.runtime_host::<NativeInstanceRuntimeHost>()?.headless_packets()
++}
++
++#[cfg(all(feature = "tun", not(mobile)))]
++pub async fn send_headless_packet(instance: &NativeCoreInstance, ip: &[u8]) -> anyhow::Result<()> {
++    anyhow::ensure!(instance.is_ready() && headless_packets(instance).is_some());
++    instance.packet_plane().send_local_ip_packet(
++        easytier_core::host::packet::HostPacket::copy_from_payload(ip),
++    ).await
++}
++
+ /// Subscribes to native presentation events owned by this instance's runtime.
+ pub fn subscribe_native_instance_event(
+     instance: &NativeCoreInstance,
+diff --git a/easytier/src/instance/mod.rs b/easytier/src/instance/mod.rs
+index 1d3ceebf7d9315eb1fed5275ec135e4b573f7f7c..00d221a7b550306e1824acc8dc2acea7c7f04485 100644
+--- a/easytier/src/instance/mod.rs
++++ b/easytier/src/instance/mod.rs
+@@ -24,6 +24,3 @@ pub mod shared_virtual_nic;
+ 
+ #[cfg(feature = "tun")]
+ pub mod virtual_nic;
+-
+-#[cfg(any(all(windows, feature = "tun"), test))]
+-pub(crate) mod windows_udp_broadcast;
+diff --git a/easytier/src/instance/runtime_host.rs b/easytier/src/instance/runtime_host.rs
+index 8a32be27015d2d5c53f62add110f78fa58613776..f7f34b912b0b5b1c0b38f68d2ddc0fb1ca42c717 100644
+--- a/easytier/src/instance/runtime_host.rs
++++ b/easytier/src/instance/runtime_host.rs
+@@ -151,6 +151,11 @@ impl NativeInstanceRuntimeHost {
+         !self.global_ctx.get_flags().no_tun
+     }
+ 
++    #[cfg(all(feature = "tun", not(mobile)))]
++    pub(super) fn headless_packets(&self) -> Option<tokio::sync::broadcast::Receiver<Vec<u8>>> {
++        self.global_ctx.get_flags().no_tun.then(|| self.tun.nic.headless.subscribe())
++    }
++
+     fn attach_runtime_tun_fd(&self, fd: i32) -> anyhow::Result<()> {
+         self.tun.attach_fd(fd)
+     }
+diff --git a/easytier/src/instance/runtime_host/tun_common.rs b/easytier/src/instance/runtime_host/tun_common.rs
+index 80c3d2ba98570ae12956806c058d743dfbbb9598..9470dfd43a846eaf0cacb30652e9aee7827b7bba 100644
+--- a/easytier/src/instance/runtime_host/tun_common.rs
++++ b/easytier/src/instance/runtime_host/tun_common.rs
+@@ -40,6 +40,7 @@ impl NicCtxContainer {
+ pub(super) struct TunNicState {
+     nic_ctx: Arc<Mutex<Option<NicCtxContainer>>>,
+     receiver: Arc<OnceLock<Arc<Mutex<HostPacketReceiver>>>>,
++    pub(super) headless: tokio::sync::broadcast::Sender<Vec<u8>>,
+ }
+ 
+ impl TunNicState {
+@@ -47,6 +48,7 @@ impl TunNicState {
+         Self {
+             nic_ctx: Arc::new(Mutex::new(None)),
+             receiver: Arc::new(OnceLock::new()),
++            headless: tokio::sync::broadcast::channel(256).0,
+         }
+     }
+ 
+@@ -92,11 +94,14 @@ impl TunNicState {
+     pub(super) async fn drain(&self) {
+         self.stop().await;
+         let receiver = self.receiver();
++        let headless = self.headless.clone();
+         let mut tasks = JoinSet::new();
+         tasks.spawn(async move {
+             let mut receiver = receiver.lock().await;
+             while let Some(packet) = receiver.recv().await {
+-                tracing::trace!(?packet, "discarded packet without a native interface");
++                if headless.receiver_count() != 0 {
++                    let _ = headless.send(packet.payload().to_vec());
++                }
+             }
+         });
+         self.nic_ctx
+diff --git a/easytier/src/instance/runtime_host/tun_desktop.rs b/easytier/src/instance/runtime_host/tun_desktop.rs
+index b4bcb6702d7adf73bd5a39ef7b885b9aa3277dbe..54bd6e72693f53091e1763d816a59059efc53fff 100644
+--- a/easytier/src/instance/runtime_host/tun_desktop.rs
++++ b/easytier/src/instance/runtime_host/tun_desktop.rs
+@@ -22,7 +22,7 @@ use crate::{
+ pub(super) struct NativeTunRuntime {
+     global_ctx: ArcGlobalCtx,
+     cancel: CancellationToken,
+-    nic: TunNicState,
++    pub(super) nic: TunNicState,
+     shared_virtual_nic_registry: ArcSharedVirtualNicRegistry,
+     static_ip_task: Mutex<Option<JoinHandle<()>>>,
+ }
+diff --git a/easytier/src/instance/shared_virtual_nic/tests.rs b/easytier/src/instance/shared_virtual_nic/tests.rs
+index 91133541978e1145ada024c82bb8f23d3887275c..ab5503e9f0c620da65eb0aa2a0f695302fe49194 100644
+--- a/easytier/src/instance/shared_virtual_nic/tests.rs
++++ b/easytier/src/instance/shared_virtual_nic/tests.rs
+@@ -12,7 +12,6 @@ const REGISTRATION: SharedVirtualNicMemberRegistrationId = uuid::Uuid::from_u128
+ #[ignore = "requires Administrator privileges and wintun.dll"]
+ async fn idle_shared_nic_releases_name_while_registry_remains_alive() {
+     use crate::{
+-        arch::windows::list_interface_firewall_rules,
+         common::config::{ConfigLoader, TomlConfigLoader},
+         instance::test_instance::TestInstance,
+     };
+@@ -35,7 +34,6 @@ async fn idle_shared_nic_releases_name_while_registry_remains_alive() {
+         registry.clone(),
+     );
+     first.run().await.unwrap();
+-    assert_eq!(list_interface_firewall_rules(name).unwrap().len(), 8);
+     let cached = registry
+         .lock()
+         .await
+@@ -54,7 +52,6 @@ async fn idle_shared_nic_releases_name_while_registry_remains_alive() {
+     })
+     .await
+     .unwrap();
+-    assert!(list_interface_firewall_rules(name).unwrap().is_empty());
+ 
+     // An independent registry has the same name-allocation boundary as a
+     // separate process. The previous registry deliberately remains alive.
+@@ -65,20 +62,10 @@ async fn idle_shared_nic_releases_name_while_registry_remains_alive() {
+     );
+     second.run().await.unwrap();
+     assert_eq!(second.get_global_ctx().get_tun_device_name().unwrap(), name);
+-    let rules = list_interface_firewall_rules(name).unwrap();
+-    assert_eq!(rules.len(), 8);
+     drop(first);
+     drop(registry);
+     drop(cached);
+-    assert_eq!(list_interface_firewall_rules(name).unwrap(), rules);
+     second.clear_resources().await;
+-    tokio::time::timeout(Duration::from_secs(5), async {
+-        while !list_interface_firewall_rules(name).unwrap().is_empty() {
+-            tokio::time::sleep(Duration::from_millis(10)).await;
+-        }
+-    })
+-    .await
+-    .unwrap();
+ }
+ 
+ fn virtual_nic_config(mtu: u32, netns: Option<&str>) -> VirtualNicConfig {
+diff --git a/easytier/src/instance/virtual_nic.rs b/easytier/src/instance/virtual_nic.rs
+index 07ff92dbee1e10d4ea48d8e6f616d120376ffa3b..070e964f629f7949a172138fdf075c265cc72fe4 100644
+--- a/easytier/src/instance/virtual_nic.rs
++++ b/easytier/src/instance/virtual_nic.rs
+@@ -36,8 +36,6 @@ use tokio::{
+     task::JoinSet,
+ };
+ use tokio_util::bytes::Bytes;
+-#[cfg(target_os = "windows")]
+-use tokio_util::task::AbortOnDropHandle;
+ use tun::{AbstractDevice, AsyncDevice, Configuration, Layer};
+ use zerocopy::{NativeEndian, NetworkEndian};
+ 
+@@ -273,8 +271,7 @@ pub struct VirtualNic {
+     ifname: Option<String>,
+     ifcfg: Box<dyn IfConfiguerTrait + Send + Sync + 'static>,
+ 
+-    // Keep the name reserved through firewall cleanup. The device
+-    // itself may already have disappeared when its forwarding tasks stop.
++    // Keep the name reserved until the device is released.
+     #[cfg(target_os = "windows")]
+     name_reservation: Option<std::os::windows::io::OwnedHandle>,
+ }
+@@ -289,16 +286,7 @@ impl Drop for VirtualNic {
+ impl VirtualNic {
+     #[cfg(target_os = "windows")]
+     pub(crate) fn clear_windows_device(&mut self) {
+-        if let Some(ifname) = self.ifname.take() {
+-            // Try to clean up firewall rules, but don't panic in destructor
+-            if let Err(error) = crate::arch::windows::remove_interface_firewall_rules(&ifname) {
+-                tracing::warn!(
+-                    %error,
+-                    "failed to remove firewall rules for interface {}",
+-                    ifname
+-                );
+-            }
+-        }
++        self.ifname.take();
+         self.name_reservation.take();
+     }
+ 
+@@ -567,16 +555,6 @@ impl VirtualNic {
+             }
+             let dev_name = self.config.dev_name.clone();
+ 
+-            match crate::arch::windows::add_self_to_firewall_allowlist() {
+-                Ok(_) => tracing::info!("add_self_to_firewall_allowlist successful!"),
+-                Err(error) => {
+-                    tracing::warn!(%error, "Failed to add Easytier to firewall allowlist, Subnet proxy and KCP proxy may not work properly.");
+-                    tracing::warn!(
+-                        "You can add firewall rules manually, or use --use-smoltcp to run with user-space TCP/IP stack."
+-                    );
+-                }
+-            }
+-
+             config.tun_name(&dev_name);
+             config.platform_config(|config| {
+                 // Wintun uses the GUID for Windows network profile identity.
+@@ -721,29 +699,6 @@ impl VirtualNic {
+ 
+         self.ifname = Some(ifname.to_owned());
+ 
+-        #[cfg(target_os = "windows")]
+-        {
+-            // Add firewall rules for virtual NIC interface to allow all traffic
+-            match crate::arch::windows::add_interface_to_firewall_allowlist(&ifname) {
+-                Ok(_) => {
+-                    tracing::info!(
+-                        "Successfully configured Windows Firewall for interface: {}",
+-                        ifname
+-                    );
+-                    tracing::info!(
+-                        "All protocols (TCP/UDP/ICMP) are now allowed on interface: {}",
+-                        ifname
+-                    );
+-                }
+-                Err(error) => {
+-                    tracing::warn!(%error, "Failed to configure Windows Firewall for interface {}\
+-                    \n\tThis may cause connectivity issues with ping and other network functions.\
+-                    \n\tPlease run as Administrator or manually configure Windows Firewall.\
+-                    \n\tAlternatively, you can disable Windows Firewall for testing purposes.", ifname);
+-                }
+-            }
+-        }
+-
+         Ok(Box::new(ft))
+     }
+ 
+@@ -1075,8 +1030,6 @@ pub struct NicCtx {
+     backend: NicBackend,
+     tasks: JoinSet<()>,
+ 
+-    #[cfg(target_os = "windows")]
+-    windows_udp_broadcast_relay: Option<AbortOnDropHandle<()>>,
+ }
+ 
+ impl NicCtx {
+@@ -1121,8 +1074,6 @@ impl NicCtx {
+             backend,
+             tasks: JoinSet::new(),
+ 
+-            #[cfg(target_os = "windows")]
+-            windows_udp_broadcast_relay: None,
+         }
+     }
+ 
+@@ -1314,30 +1265,6 @@ impl NicCtx {
+         Ok(())
+     }
+ 
+-    #[cfg(target_os = "windows")]
+-    fn start_windows_udp_broadcast_relay(&mut self, virtual_ipv4: Ipv4Inet) {
+-        if !self.global_ctx.get_flags().enable_udp_broadcast_relay {
+-            return;
+-        }
+-
+-        match super::windows_udp_broadcast::start(
+-            self.packet_plane.clone(),
+-            self.global_ctx.clone(),
+-            virtual_ipv4,
+-        ) {
+-            Ok(handle) => {
+-                self.windows_udp_broadcast_relay = Some(handle);
+-                tracing::info!("Windows UDP broadcast relay started");
+-            }
+-            Err(err) => {
+-                tracing::warn!(
+-                    ?err,
+-                    "failed to start Windows UDP broadcast relay; administrator privileges are required"
+-                );
+-            }
+-        }
+-    }
+-
+     async fn apply_route_changes(
+         backend: &NicBackend,
+         cur_proxy_cidrs: &mut BTreeSet<cidr::Ipv4Cidr>,
+@@ -1635,8 +1562,6 @@ impl NicCtx {
+             if !self.global_ctx.config.get_dhcp() {
+                 self.monitor_static_ipv4(ipv4_addr).await?;
+             }
+-            #[cfg(target_os = "windows")]
+-            self.start_windows_udp_broadcast_relay(ipv4_addr);
+         }
+ 
+         // Assign IPv6 address if provided
+@@ -1790,7 +1715,6 @@ mod tests {
+     #[ignore = "requires Administrator privileges and wintun.dll"]
+     async fn windows_device_identity_survives_recreation(#[case] dev_name: Option<&str>) {
+         use crate::{
+-            arch::windows::list_interface_firewall_rules,
+             common::{
+                 config::{ConfigLoader, TomlConfigLoader},
+                 ifcfg::RegistryManager,
+@@ -1820,7 +1744,6 @@ mod tests {
+         first.run().await.unwrap();
+         let name = first.get_global_ctx().get_tun_device_name().unwrap();
+         let guid = RegistryManager::find_interface_guid(&name).unwrap();
+-        assert_eq!(list_interface_firewall_rules(&name).unwrap().len(), 8);
+         // The resolved name is runtime state, not an explicit request to share
+         // the device when this GlobalCtx next recreates its NIC.
+         assert_eq!(
+@@ -1865,24 +1788,9 @@ mod tests {
+                 RegistryManager::find_interface_guid(&other_name).unwrap(),
+                 other_guid,
+             );
+-            assert_eq!(list_interface_firewall_rules(&name).unwrap().len(), 8);
+             restarted.clear_resources().await;
+-            assert_eq!(list_interface_firewall_rules(&other_name).unwrap().len(), 8);
+-            if dev_name.is_none() {
+-                assert!(list_interface_firewall_rules(&name).unwrap().is_empty());
+-            }
+         }
+         other.clear_resources().await;
+-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+-            while !list_interface_firewall_rules(&other_name)
+-                .unwrap()
+-                .is_empty()
+-            {
+-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+-            }
+-        })
+-        .await
+-        .unwrap();
+     }
+ 
+     #[cfg(target_os = "linux")]

@@ -1,0 +1,64 @@
+name: moondrop-os
+services:
+  coord:
+    build:
+      context: ../../..
+      dockerfile: deploy/linux/Dockerfile.coord
+    image: moondrop-coord:local
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    volumes:
+      - type: bind
+        source: ./coord.toml
+        target: /etc/moondrop/coord.toml
+        read_only: true
+        bind:
+          create_host_path: false
+      - coord-data:/var/lib/moondrop
+    # 默认只开放本机调试口。裸 IP + 内置 TLS 时在 .env 设置 COORD_BIND=0.0.0.0:29880
+    ports:
+      - "${COORD_BIND:-127.0.0.1:29881}:29880/tcp"
+
+  relay:
+    image: "${RELAY_IMAGE:-moondrop-relay:local}"
+    restart: unless-stopped
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    command:
+      - --instance-name
+      - moondrop-os
+      - --no-tun
+      - --listeners
+      - tcp://0.0.0.0:11010
+      - udp://0.0.0.0:11010
+      - --relay-network-whitelist
+      - "${RELAY_NETWORKS:-moondrop-*}"
+    ports:
+      - "11010:11010/tcp"
+      - "11010:11010/udp"
+
+  caddy:
+    image: caddy:2-alpine
+    profiles: [caddy]
+    restart: unless-stopped
+    depends_on: [coord]
+    ports:
+      - "80:80/tcp"
+      - "443:443/tcp"
+      - "29880:443/tcp"
+    volumes:
+      - type: bind
+        source: ./Caddyfile
+        target: /etc/caddy/Caddyfile
+        read_only: true
+        bind:
+          create_host_path: false
+      - caddy-data:/data
+      - caddy-config:/config
+
+volumes:
+  coord-data:
+  caddy-data:
+  caddy-config:

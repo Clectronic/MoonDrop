@@ -1,0 +1,4152 @@
+Subject: [MoonDrop 3.0.0 Track H] 0003-moondrop-3.0.0-control.patch
+Base-Commit: 0cd32abaaa141d262477d039ac447b38fe99c394
+
+diff --git a/src/confighttp.cpp b/src/confighttp.cpp
+index e270dd761dc714c8919aa1fce011b7994d34fd66..6e553cafaeb34e5d29beb09c9bc72d922107363b 100644
+--- a/src/confighttp.cpp
++++ b/src/confighttp.cpp
+@@ -1,1585 +1,598 @@
+-/**
+- * @file src/confighttp.cpp
+- * @brief Definitions for the Web UI Config HTTPS server.
+- *
+- * @todo Authentication, better handling of routes common to nvhttp, cleanup
+- */
+-#define BOOST_BIND_GLOBAL_PLACEHOLDERS
+-
+-// standard includes
++// MoonDropService control channel. No browser, cookies or shared media credentials.
++#include <boost/asio/ssl.hpp>
++#include <Simple-Web-Server/server_https.hpp>
++#include <openssl/pem.h>
++#include <openssl/rand.h>
++#include <algorithm>
++#include <atomic>
++#include <cctype>
++#include <climits>
++#include <condition_variable>
++#include <cstdlib>
+ #include <filesystem>
+ #include <fstream>
+-#include <set>
+-#include <sstream>
++#include <functional>
++#include <iostream>
++#include <mutex>
++#include <string>
+ #include <thread>
+-#include <numeric>
+-#include <algorithm>
+ 
+-// lib includes
+-#include <boost/algorithm/string.hpp>
+-#include <boost/asio/ssl/context.hpp>
+-#include <boost/filesystem.hpp>
+-#include <nlohmann/json.hpp>
+-#include <Simple-Web-Server/crypto.hpp>
+-#include <Simple-Web-Server/server_https.hpp>
++#ifdef _WIN32
++  #include <windows.h>
++#endif
+ 
+-// local includes
+-#include "config.h"
+ #include "confighttp.h"
+-#include "crypto.h"
+-#include "display_device.h"
+-#include "file_handler.h"
++#include "config.h"
++#include "entry_handler.h"
+ #include "globals.h"
+-#include "httpcommon.h"
+ #include "logging.h"
+ #include "network.h"
+ #include "nvhttp.h"
+-#include "platform/common.h"
+ #include "process.h"
+-#include "utility.h"
+-#include "uuid.h"
+-
+-#ifdef _WIN32
+-  #include "platform/windows/utils.h"
+-#endif
+-
+-using namespace std::literals;
++#include "rtsp.h"
+ 
+ namespace confighttp {
+-  namespace fs = std::filesystem;
+-
+-  using https_server_t = SimpleWeb::Server<SimpleWeb::HTTPS>;
+-  using args_t = SimpleWeb::CaseInsensitiveMultimap;
+-  using resp_https_t = std::shared_ptr<typename SimpleWeb::ServerBase<SimpleWeb::HTTPS>::Response>;
+-  using req_https_t = std::shared_ptr<typename SimpleWeb::ServerBase<SimpleWeb::HTTPS>::Request>;
+-
+-  // Keep the base enum for client operations.
+-  enum class op_e {
+-    ADD,    ///< Add client
+-    REMOVE  ///< Remove client
+-  };
+-
+-  // SESSION COOKIE
+-  std::string sessionCookie;
+-  static std::chrono::time_point<std::chrono::steady_clock> cookie_creation_time;
+-
+-  /**
+-   * @brief Log the request details.
+-   * @param request The HTTP request object.
+-   */
+-  void print_req(const req_https_t &request) {
+-    BOOST_LOG(debug) << "METHOD :: "sv << request->method;
+-    BOOST_LOG(debug) << "DESTINATION :: "sv << request->path;
+-    for (auto &[name, val] : request->header) {
+-      BOOST_LOG(debug) << name << " -- " << (name == "Authorization" ? "CREDENTIALS REDACTED" : val);
+-    }
+-    BOOST_LOG(debug) << " [--] "sv;
+-    for (auto &[name, val] : request->parse_query_string()) {
+-      BOOST_LOG(debug) << name << " -- " << val;
+-    }
+-    BOOST_LOG(debug) << " [--] "sv;
+-  }
+-
+-  /**
+-   * @brief Send a response.
+-   * @param response The HTTP response object.
+-   * @param output_tree The JSON tree to send.
+-   */
+-  void send_response(resp_https_t response, const nlohmann::json &output_tree) {
+-    SimpleWeb::CaseInsensitiveMultimap headers;
+-    headers.emplace("Content-Type", "application/json");
+-    headers.emplace("X-Frame-Options", "DENY");
+-    headers.emplace("Content-Security-Policy", "frame-ancestors 'none';");
+-    response->write(output_tree.dump(), headers);
+-  }
+-
+-  /**
+-   * @brief Send a 401 Unauthorized response.
+-   * @param response The HTTP response object.
+-   * @param request The HTTP request object.
+-   */
+-  void send_unauthorized(resp_https_t response, req_https_t request) {
+-    auto address = net::addr_to_normalized_string(request->remote_endpoint().address());
+-    BOOST_LOG(info) << "Web UI: ["sv << address << "] -- not authorized"sv;
+-    constexpr SimpleWeb::StatusCode code = SimpleWeb::StatusCode::client_error_unauthorized;
+-    nlohmann::json tree;
+-    tree["status_code"] = code;
+-    tree["status"] = false;
+-    tree["error"] = "Unauthorized";
+-    const SimpleWeb::CaseInsensitiveMultimap headers {
+-      {"Content-Type", "application/json"},
+-      {"X-Frame-Options", "DENY"},
+-      {"Content-Security-Policy", "frame-ancestors 'none';"}
+-    };
+-    response->write(code, tree.dump(), headers);
+-  }
+-
+-  /**
+-   * @brief Send a redirect response.
+-   * @param response The HTTP response object.
+-   * @param request The HTTP request object.
+-   * @param path The path to redirect to.
+-   */
+-  void send_redirect(resp_https_t response, req_https_t request, const char *path) {
+-    auto address = net::addr_to_normalized_string(request->remote_endpoint().address());
+-    BOOST_LOG(info) << "Web UI: ["sv << address << "] -- redirecting"sv;
+-    const SimpleWeb::CaseInsensitiveMultimap headers {
+-      {"Location", path},
+-      {"X-Frame-Options", "DENY"},
+-      {"Content-Security-Policy", "frame-ancestors 'none';"}
+-    };
+-    response->write(SimpleWeb::StatusCode::redirection_temporary_redirect, headers);
+-  }
+-
+-  /**
+-   * @brief Retrieve the value of a key from a cookie string.
+-   * @param cookieString The cookie header string.
+-   * @param key The key to search.
+-   * @return The value if found, empty string otherwise.
+-   */
+-  std::string getCookieValue(const std::string& cookieString, const std::string& key) {
+-    std::string keyWithEqual = key + "=";
+-    std::size_t startPos = cookieString.find(keyWithEqual);
+-    if (startPos == std::string::npos)
+-      return "";
+-    startPos += keyWithEqual.length();
+-    std::size_t endPos = cookieString.find(";", startPos);
+-    if (endPos == std::string::npos)
+-      return cookieString.substr(startPos);
+-    return cookieString.substr(startPos, endPos - startPos);
+-  }
+-
+-  /**
+-   * @brief Check if the IP origin is allowed.
+-   * @param response The HTTP response object.
+-   * @param request The HTTP request object.
+-   * @return True if allowed, false otherwise.
+-   */
+-  bool checkIPOrigin(resp_https_t response, req_https_t request) {
+-    auto address = net::addr_to_normalized_string(request->remote_endpoint().address());
+-    auto ip_type = net::from_address(address);
+-    if (ip_type > http::origin_web_ui_allowed) {
+-      BOOST_LOG(info) << "Web UI: ["sv << address << "] -- denied"sv;
+-      response->write(SimpleWeb::StatusCode::client_error_forbidden);
+-      return false;
+-    }
+-    return true;
+-  }
+-
+-  /**
+-   * @brief Authenticate the request.
+-   * @param response The HTTP response object.
+-   * @param request The HTTP request object.
+-   * @param needsRedirect Whether to redirect on failure.
+-   * @return True if authenticated, false otherwise.
+-   *
+-   * This function uses session cookies (if set) and ensures they have not expired.
+-   */
+-  bool authenticate(resp_https_t response, req_https_t request, bool needsRedirect = false) {
+-    if (!checkIPOrigin(response, request))
+-      return false;
+-    // If credentials not set, redirect to welcome.
+-    if (config::sunshine.username.empty()) {
+-      send_redirect(response, request, "/welcome");
+-      return false;
+-    }
+-    // Guard: on failure, redirect if requested.
+-    auto fg = util::fail_guard([&]() {
+-      if (needsRedirect) {
+-        std::string redir_path = "/login?redir=.";
+-        redir_path += request->path;
+-        send_redirect(response, request, redir_path.c_str());
+-      } else {
+-        send_unauthorized(response, request);
++  namespace {
++    using json = nlohmann::json;
++    using Code = SimpleWeb::StatusCode;
++    using Server = SimpleWeb::Server<SimpleWeb::HTTPS>;
++    using Request = std::shared_ptr<Server::Request>;
++    using Response = std::shared_ptr<Server::Response>;
++    using Clock = std::chrono::steady_clock;
++    namespace fs = std::filesystem;
++
++    // Only a locally provisioned, self-signed MoonDropService leaf is trusted.
++    // Keep normal time, purpose and chain validation in addition to leaf pinning.
++    class Management final: public Server {
++    public:
++      Management(const fs::path &dir):
++          Server((dir / "management.pem").string(), (dir / "management.key").string(),
++                 (dir / "service.pem").string()) {
++        const auto file = (dir / "service.pem").string();
++        crypto::bio_t bio(BIO_new_file(file.c_str(), "rb"));
++        std::shared_ptr<X509> pin(bio ? PEM_read_bio_X509(bio.get(), nullptr, nullptr, nullptr) : nullptr, X509_free);
++        if (!pin || SSL_CTX_set_min_proto_version(context.native_handle(), TLS1_2_VERSION) != 1)
++          throw std::runtime_error("Missing service pin");
++        context.set_verify_callback([pin](bool valid, boost::asio::ssl::verify_context &verification) {
++          auto *chain = verification.native_handle();
++          return valid && X509_STORE_CTX_get_error_depth(chain) == 0 &&
++                 X509_cmp(pin.get(), X509_STORE_CTX_get_current_cert(chain)) == 0;
++        });
++        SSL_CTX_set_options(context.native_handle(), SSL_OP_NO_TICKET | SSL_OP_NO_RENEGOTIATION);
++        SSL_CTX_set_session_cache_mode(context.native_handle(), SSL_SESS_CACHE_OFF);
+       }
+-    });
+-    if (sessionCookie.empty())
+-      return false;
+-    // Check for expiry
+-    if (std::chrono::steady_clock::now() - cookie_creation_time > SESSION_EXPIRE_DURATION) {
+-      sessionCookie.clear();
+-      return false;
+-    }
+-    auto cookies = request->header.find("cookie");
+-    if (cookies == request->header.end())
+-      return false;
+-    auto authCookie = getCookieValue(cookies->second, "auth");
+-    if (authCookie.empty() ||
+-        util::hex(crypto::hash(authCookie + config::sunshine.salt)).to_string() != sessionCookie)
+-      return false;
+-    fg.disable();
+-    return true;
+-  }
+-
+-  /**
+-   * @brief Send a 404 Not Found response.
+-   * @param response The HTTP response object.
+-   * @param request The HTTP request object.
+-   */
+-  void not_found(resp_https_t response, [[maybe_unused]] req_https_t request) {
+-    constexpr SimpleWeb::StatusCode code = SimpleWeb::StatusCode::client_error_not_found;
+-    nlohmann::json tree;
+-    tree["status_code"] = static_cast<int>(code);
+-    tree["error"] = "Not Found";
+-    SimpleWeb::CaseInsensitiveMultimap headers;
+-    headers.emplace("Content-Type", "application/json");
+-    headers.emplace("X-Frame-Options", "DENY");
+-    headers.emplace("Content-Security-Policy", "frame-ancestors 'none';");
+-
+-    response->write(code, tree.dump(), headers);
+-  }
+-
+-  /**
+-   * @brief Send a 400 Bad Request response.
+-   * @param response The HTTP response object.
+-   * @param request The HTTP request object.
+-   * @param error_message The error message.
+-   */
+-  void bad_request(resp_https_t response, [[maybe_unused]] req_https_t request, const std::string &error_message = "Bad Request") {
+-    constexpr SimpleWeb::StatusCode code = SimpleWeb::StatusCode::client_error_bad_request;
+-    nlohmann::json tree;
+-    tree["status_code"] = static_cast<int>(code);
+-    tree["status"] = false;
+-    tree["error"] = error_message;
+-    SimpleWeb::CaseInsensitiveMultimap headers;
+-    headers.emplace("Content-Type", "application/json");
+-    headers.emplace("X-Frame-Options", "DENY");
+-    headers.emplace("Content-Security-Policy", "frame-ancestors 'none';");
+-
+-    response->write(code, tree.dump(), headers);
+-  }
+-
+-
+-  /**
+-   * @brief Validate the request content type and send bad request when mismatch.
+-   * @param response The HTTP response object.
+-   * @param request The HTTP request object.
+-   * @param contentType The required content type.
+-   */
+-  bool validateContentType(resp_https_t response, req_https_t request, const std::string_view& contentType) {
+-    auto requestContentType = request->header.find("content-type");
+-    if (requestContentType == request->header.end()) {
+-      bad_request(response, request, "Content type not provided");
+-      return false;
+-    }
+-
+-    // Extract the media type part before any parameters (e.g., charset)
+-    std::string actualContentType = requestContentType->second;
+-    size_t semicolonPos = actualContentType.find(';');
+-    if (semicolonPos != std::string::npos) {
+-      actualContentType = actualContentType.substr(0, semicolonPos);
+-    }
+-
+-    // Trim whitespace and convert to lowercase for case-insensitive comparison
+-    boost::algorithm::trim(actualContentType);
+-    boost::algorithm::to_lower(actualContentType);
+-
+-    std::string expectedContentType(contentType);
+-    boost::algorithm::to_lower(expectedContentType);
+-
+-    if (actualContentType != expectedContentType) {
+-      bad_request(response, request, "Content type mismatch");
+-      return false;
+-    }
+-    return true;
+-
+-    return true;
+-  }
+-
+-  /**
+-   * @brief Get the index page.
+-   * @param response The HTTP response object.
+-   * @param request The HTTP request object.
+-   */
+-  void getIndexPage(resp_https_t response, req_https_t request) {
+-    if (!authenticate(response, request, true)) {
+-      return;
+-    }
+-
+-    print_req(request);
+-
+-    std::string content = file_handler::read_file(WEB_DIR "index.html");
+-    SimpleWeb::CaseInsensitiveMultimap headers;
+-    headers.emplace("Content-Type", "text/html; charset=utf-8");
+-    headers.emplace("X-Frame-Options", "DENY");
+-    headers.emplace("Content-Security-Policy", "frame-ancestors 'none';");
+-    response->write(content, headers);
+-  }
+-
+-  /**
+-   * @brief Get the PIN page.
+-   * @param response The HTTP response object.
+-   * @param request The HTTP request object.
+-   */
+-  void getPinPage(resp_https_t response, req_https_t request) {
+-    if (!authenticate(response, request, true)) {
+-      return;
+-    }
+-
+-    print_req(request);
+-
+-    std::string content = file_handler::read_file(WEB_DIR "pin.html");
+-    SimpleWeb::CaseInsensitiveMultimap headers;
+-    headers.emplace("Content-Type", "text/html; charset=utf-8");
+-    headers.emplace("X-Frame-Options", "DENY");
+-    headers.emplace("Content-Security-Policy", "frame-ancestors 'none';");
+-    response->write(content, headers);
+-  }
+-
+-  /**
+-   * @brief Get the apps page.
+-   * @param response The HTTP response object.
+-   * @param request The HTTP request object.
+-   */
+-  void getAppsPage(resp_https_t response, req_https_t request) {
+-    if (!authenticate(response, request, true)) {
+-      return;
+-    }
+-
+-    print_req(request);
+-
+-    std::string content = file_handler::read_file(WEB_DIR "apps.html");
+-    SimpleWeb::CaseInsensitiveMultimap headers;
+-    headers.emplace("Content-Type", "text/html; charset=utf-8");
+-    headers.emplace("X-Frame-Options", "DENY");
+-    headers.emplace("Content-Security-Policy", "frame-ancestors 'none';");
+-    headers.emplace("Access-Control-Allow-Origin", "https://images.igdb.com/");
+-    response->write(content, headers);
+-  }
+-
+-  /**
+-   * @brief Get the clients page.
+-   * @param response The HTTP response object.
+-   * @param request The HTTP request object.
+-   */
+-  void getClientsPage(resp_https_t response, req_https_t request) {
+-    if (!authenticate(response, request, true)) {
+-      return;
+-    }
+-
+-    print_req(request);
+-
+-    std::string content = file_handler::read_file(WEB_DIR "clients.html");
+-    SimpleWeb::CaseInsensitiveMultimap headers;
+-    headers.emplace("Content-Type", "text/html; charset=utf-8");
+-    headers.emplace("X-Frame-Options", "DENY");
+-    headers.emplace("Content-Security-Policy", "frame-ancestors 'none';");
+-    response->write(content, headers);
+-  }
+-
+-  /**
+-   * @brief Get the configuration page.
+-   * @param response The HTTP response object.
+-   * @param request The HTTP request object.
+-   */
+-  void getConfigPage(resp_https_t response, req_https_t request) {
+-    if (!authenticate(response, request, true)) {
+-      return;
+-    }
+-
+-    print_req(request);
+-
+-    std::string content = file_handler::read_file(WEB_DIR "config.html");
+-    SimpleWeb::CaseInsensitiveMultimap headers;
+-    headers.emplace("Content-Type", "text/html; charset=utf-8");
+-    headers.emplace("X-Frame-Options", "DENY");
+-    headers.emplace("Content-Security-Policy", "frame-ancestors 'none';");
+-    response->write(content, headers);
+-  }
+-
+-  /**
+-   * @brief Get the password page.
+-   * @param response The HTTP response object.
+-   * @param request The HTTP request object.
+-   */
+-  void getPasswordPage(resp_https_t response, req_https_t request) {
+-    if (!authenticate(response, request, true)) {
+-      return;
+-    }
+-
+-    print_req(request);
+-
+-    std::string content = file_handler::read_file(WEB_DIR "password.html");
+-    SimpleWeb::CaseInsensitiveMultimap headers;
+-    headers.emplace("Content-Type", "text/html; charset=utf-8");
+-    headers.emplace("X-Frame-Options", "DENY");
+-    headers.emplace("Content-Security-Policy", "frame-ancestors 'none';");
+-    response->write(content, headers);
+-  }
+-
+-  /**
+-   * @brief Get the login page.
+-   * @param response The HTTP response object.
+-   * @param request The HTTP request object.
+-   *
+-   * @todo Combine this function with getWelcomePage if appropriate.
+-   */
+-  void getLoginPage(resp_https_t response, req_https_t request) {
+-    if (!checkIPOrigin(response, request)) {
+-      return;
+-    }
+-
+-    if (config::sunshine.username.empty()) {
+-      send_redirect(response, request, "/welcome");
+-      return;
+-    }
+-
+-    std::string content = file_handler::read_file(WEB_DIR "login.html");
+-    SimpleWeb::CaseInsensitiveMultimap headers;
+-    headers.emplace("Content-Type", "text/html; charset=utf-8");
+-    headers.emplace("X-Frame-Options", "DENY");
+-    headers.emplace("Content-Security-Policy", "frame-ancestors 'none';");
+-    response->write(content, headers);
+-  }
+-
+-  /**
+-   * @brief Get the welcome page.
+-   * @param response The HTTP response object.
+-   * @param request The HTTP request object.
+-   */
+-  void getWelcomePage(resp_https_t response, req_https_t request) {
+-    print_req(request);
+-
+-    if (!config::sunshine.username.empty()) {
+-      send_redirect(response, request, "/");
+-      return;
+-    }
+-
+-    std::string content = file_handler::read_file(WEB_DIR "welcome.html");
+-    SimpleWeb::CaseInsensitiveMultimap headers;
+-    headers.emplace("Content-Type", "text/html; charset=utf-8");
+-    headers.emplace("X-Frame-Options", "DENY");
+-    headers.emplace("Content-Security-Policy", "frame-ancestors 'none';");
+-    response->write(content, headers);
+-  }
+-
+-  /**
+-   * @brief Get the troubleshooting page.
+-   * @param response The HTTP response object.
+-   * @param request The HTTP request object.
+-   */
+-  void getTroubleshootingPage(resp_https_t response, req_https_t request) {
+-    if (!authenticate(response, request, true)) {
+-      return;
+-    }
+-
+-    print_req(request);
+-
+-    std::string content = file_handler::read_file(WEB_DIR "troubleshooting.html");
+-    SimpleWeb::CaseInsensitiveMultimap headers;
+-    headers.emplace("Content-Type", "text/html; charset=utf-8");
+-    headers.emplace("X-Frame-Options", "DENY");
+-    headers.emplace("Content-Security-Policy", "frame-ancestors 'none';");
+-    response->write(content, headers);
+-  }
+-
+-  /**
+-   * @brief Get the favicon image.
+-   * @param response The HTTP response object.
+-   * @param request The HTTP request object.
+-   */
+-  void getFaviconImage(resp_https_t response, req_https_t request) {
+-    print_req(request);
+-
+-    std::ifstream in(WEB_DIR "images/apollo.ico", std::ios::binary);
+-    SimpleWeb::CaseInsensitiveMultimap headers;
+-    headers.emplace("Content-Type", "image/x-icon");
+-    headers.emplace("X-Frame-Options", "DENY");
+-    headers.emplace("Content-Security-Policy", "frame-ancestors 'none';");
+-    response->write(SimpleWeb::StatusCode::success_ok, in, headers);
+-  }
+-
+-  /**
+-   * @brief Get the Apollo logo image.
+-   * @param response The HTTP response object.
+-   * @param request The HTTP request object.
+-   *
+-   * @todo combine function with getFaviconImage and possibly getNodeModules
+-   * @todo use mime_types map
+-   */
+-  void getApolloLogoImage(resp_https_t response, req_https_t request) {
+-    print_req(request);
+-
+-    std::ifstream in(WEB_DIR "images/logo-apollo-45.png", std::ios::binary);
+-    SimpleWeb::CaseInsensitiveMultimap headers;
+-    headers.emplace("Content-Type", "image/png");
+-    headers.emplace("X-Frame-Options", "DENY");
+-    headers.emplace("Content-Security-Policy", "frame-ancestors 'none';");
+-    response->write(SimpleWeb::StatusCode::success_ok, in, headers);
+-  }
+-
+-  /**
+-   * @brief Check if a path is a child of another path.
+-   * @param base The base path.
+-   * @param query The path to check.
+-   * @return True if the path is a child of the base path, false otherwise.
+-   */
+-  bool isChildPath(fs::path const &base, fs::path const &query) {
+-    auto relPath = fs::relative(base, query);
+-    return *(relPath.begin()) != fs::path("..");
+-  }
+-
+-  /**
+-   * @brief Get an asset from the node_modules directory.
+-   * @param response The HTTP response object.
+-   * @param request The HTTP request object.
+-   */
+-  void getNodeModules(resp_https_t response, req_https_t request) {
+-    print_req(request);
+-
+-    fs::path webDirPath(WEB_DIR);
+-    fs::path nodeModulesPath(webDirPath / "assets");
+-
+-    // .relative_path is needed to shed any leading slash that might exist in the request path
+-    auto filePath = fs::weakly_canonical(webDirPath / fs::path(request->path).relative_path());
+-
+-    // Don't do anything if file does not exist or is outside the assets directory
+-    if (!isChildPath(filePath, nodeModulesPath)) {
+-      BOOST_LOG(warning) << "Someone requested a path " << filePath << " that is outside the assets folder";
+-      bad_request(response, request);
+-      return;
+-    }
+-
+-    if (!fs::exists(filePath)) {
+-      not_found(response, request);
+-      return;
+-    }
+-
+-    auto relPath = fs::relative(filePath, webDirPath);
+-    // get the mime type from the file extension mime_types map
+-    // remove the leading period from the extension
+-    auto mimeType = mime_types.find(relPath.extension().string().substr(1));
+-    if (mimeType == mime_types.end()) {
+-      bad_request(response, request);
+-      return;
+-    }
+-    SimpleWeb::CaseInsensitiveMultimap headers;
+-    headers.emplace("Content-Type", mimeType->second);
+-    headers.emplace("X-Frame-Options", "DENY");
+-    headers.emplace("Content-Security-Policy", "frame-ancestors 'none';");
+-    std::ifstream in(filePath.string(), std::ios::binary);
+-    response->write(SimpleWeb::StatusCode::success_ok, in, headers);
+-  }
++    };
+ 
+-  /**
+-   * @brief Get the list of available applications.
+-   * @param response The HTTP response object.
+-   * @param request The HTTP request object.
+-   *
+-   * @api_examples{/api/apps| GET| null}
+-   */
+-  void getApps(resp_https_t response, req_https_t request) {
+-    if (!authenticate(response, request)) {
+-      return;
++    bool header(const Request &req, const char *key, const std::string &value) {
++      return req->header.count(key) == 1 && req->header.find(key)->second == value;
+     }
+ 
+-    print_req(request);
+-
+-    try {
+-      std::string content = file_handler::read_file(config::stream.file_apps.c_str());
+-      nlohmann::json file_tree = nlohmann::json::parse(content);
+-
+-      file_tree["current_app"] = proc::proc.get_running_app_uuid();
+-      file_tree["host_uuid"] = http::unique_id;
+-      file_tree["host_name"] = config::nvhttp.sunshine_name;
+-
+-      send_response(response, file_tree);
+-    } catch (std::exception &e) {
+-      BOOST_LOG(warning) << "GetApps: "sv << e.what();
+-      bad_request(response, request, e.what());
++    void reply(const Response &res, Code code, const json &body = {{"status", false}}) {
++      const auto payload = body.dump();
++      res->close_connection_after_response = true;
++      res->write(code, payload, {{"Content-Type", "application/json"},
++                                 {"Content-Length", std::to_string(payload.size())},
++                                 {"Cache-Control", "no-store"}, {"Connection", "close"}});
+     }
+-  }
+ 
+-  /**
+-   * @brief Save an application. To save a new application the UUID must be empty.
+-   *        To update an existing application, you must provide the current UUID of the application.
+-   * @param response The HTTP response object.
+-   * @param request The HTTP request object.
+-   * The body for the post request should be JSON serialized in the following format:
+-   * @code{.json}
+-   * {
+-   *   "name": "Application Name",
+-   *   "output": "Log Output Path",
+-   *   "cmd": "Command to run the application",
+-   *   "exclude-global-prep-cmd": false,
+-   *   "elevated": false,
+-   *   "auto-detach": true,
+-   *   "wait-all": true,
+-   *   "exit-timeout": 5,
+-   *   "prep-cmd": [
+-   *     {
+-   *       "do": "Command to prepare",
+-   *       "undo": "Command to undo preparation",
+-   *       "elevated": false
+-   *     }
+-   *   ],
+-   *   "detached": [
+-   *     "Detached command"
+-   *   ],
+-   *   "image-path": "Full path to the application image. Must be a png file.",
+-   *   "uuid": "aaaa-bbbb"
+-   * }
+-   * @endcode
+-   *
+-   * @api_examples{/api/apps| POST| {"name":"Hello, World!","uuid": "aaaa-bbbb"}}
+-   */
+-  void saveApp(resp_https_t response, req_https_t request) {
+-    if (!validateContentType(response, request, "application/json") || !authenticate(response, request)) {
+-      return;
++    void reply_and_then(const Response &res, Code code, const json &body, std::function<void()> on_sent) {
++      const auto payload = body.dump();
++      res->close_connection_after_response = true;
++      res->write(code, payload, {{"Content-Type", "application/json"},
++                                 {"Content-Length", std::to_string(payload.size())},
++                                 {"Cache-Control", "no-store"}, {"Connection", "close"}});
++      res->send([cb = std::move(on_sent)](const SimpleWeb::error_code &) {
++        if (cb) cb();
++      });
+     }
+ 
+-    print_req(request);
+-
+-    std::stringstream ss;
+-    ss << request->content.rdbuf();
+-
+-    BOOST_LOG(info) << config::stream.file_apps;
+-    try {
+-      // TODO: Input Validation
+-
+-      // Read the input JSON from the request body.
+-      nlohmann::json inputTree = nlohmann::json::parse(ss.str());
+-
+-      // Read the existing apps file.
+-      std::string content = file_handler::read_file(config::stream.file_apps.c_str());
+-      nlohmann::json fileTree = nlohmann::json::parse(content);
+-
+-      // Migrate/merge the new app into the file tree.
+-      proc::migrate_apps(&fileTree, &inputTree);
+-
+-      // Write the updated file tree back to disk.
+-      file_handler::write_file(config::stream.file_apps.c_str(), fileTree.dump(4));
+-      proc::refresh(config::stream.file_apps);
+-
+-      // Prepare and send the output response.
+-      nlohmann::json outputTree;
+-      outputTree["status"] = true;
+-      send_response(response, outputTree);
+-    }
+-    catch (std::exception &e) {
+-      BOOST_LOG(warning) << "SaveApp: "sv << e.what();
+-      bad_request(response, request, e.what());
+-    }
+-  }
+-
+-  /**
+-   * @brief Close the currently running application.
+-   * @param response The HTTP response object.
+-   * @param request The HTTP request object.
+-   *
+-   * @api_examples{/api/apps/close| POST| null}
+-   */
+-  void closeApp(resp_https_t response, req_https_t request) {
+-    if (!validateContentType(response, request, "application/json") || !authenticate(response, request)) {
+-      return;
+-    }
+-
+-    print_req(request);
+-
+-    proc::proc.terminate();
+-    nlohmann::json output_tree;
+-    output_tree["status"] = true;
+-    send_response(response, output_tree);
+-  }
+-
+-  /**
+-   * @brief Reorder applications.
+-   * @param response The HTTP response object.
+-   * @param request The HTTP request object.
+-   *
+-   * @api_examples{/api/apps/reorder| POST| {"order": ["aaaa-bbbb", "cccc-dddd"]}}
+-   */
+-  void reorderApps(resp_https_t response, req_https_t request) {
+-    if (!validateContentType(response, request, "application/json") || !authenticate(response, request)) {
+-      return;
++    bool printable(const std::string &value) {
++      return !value.empty() && value.size() <= 64 &&
++             std::none_of(value.begin(), value.end(), [](unsigned char c) { return c < 32 || c == 127; });
+     }
+ 
+-    print_req(request);
+-
+-    try {
+-      std::stringstream ss;
+-      ss << request->content.rdbuf();
+-
+-      nlohmann::json input_tree = nlohmann::json::parse(ss.str());
+-      nlohmann::json output_tree;
+-
+-      // Read the existing apps file.
+-      std::string content = file_handler::read_file(config::stream.file_apps.c_str());
+-      nlohmann::json fileTree = nlohmann::json::parse(content);
+-
+-      // Get the desired order of UUIDs from the request.
+-      if (!input_tree.contains("order") || !input_tree["order"].is_array()) {
+-        throw std::runtime_error("Missing or invalid 'order' array in request body");
++    bool valid_uuid(const std::string &uuid) {
++      if (uuid.size() != 36) return false;
++      for (size_t i = 0; i < uuid.size(); ++i) {
++        if ((i == 8 || i == 13 || i == 18 || i == 23) ? uuid[i] != '-' :
++            !std::isxdigit(static_cast<unsigned char>(uuid[i]))) return false;
+       }
+-      const auto& order_uuids_json = input_tree["order"];
+-
+-      // Get the original apps array from the fileTree.
+-      // Default to an empty array if "apps" key is missing or if it's present but not an array (after logging an error).
+-      nlohmann::json original_apps_list = nlohmann::json::array();
+-      if (fileTree.contains("apps")) {
+-        if (fileTree["apps"].is_array()) {
+-          original_apps_list = fileTree["apps"];
+-        } else {
+-          // "apps" key exists but is not an array. This is a malformed state.
+-          BOOST_LOG(error) << "ReorderApps: 'apps' key in apps configuration file ('" << config::stream.file_apps
+-                           << "') is present but not an array.";
+-          throw std::runtime_error("'apps' in file is not an array, cannot reorder.");
+-        }
+-      } else {
+-        // "apps" key is missing. Treat as an empty list. Reordering an empty list is valid.
+-        BOOST_LOG(debug) << "ReorderApps: 'apps' key missing in apps configuration file ('" << config::stream.file_apps
+-                         << "'). Treating as an empty list for reordering.";
+-        // original_apps_list is already an empty array, so no specific action needed here.
+-      }
+-
+-      nlohmann::json reordered_apps_list = nlohmann::json::array();
+-      std::vector<bool> item_moved(original_apps_list.size(), false);
+-
+-      // Phase 1: Place apps according to the 'order' array from the request.
+-      // Iterate through the desired order of UUIDs.
+-      for (const auto& uuid_json_value : order_uuids_json) {
+-        if (!uuid_json_value.is_string()) {
+-          BOOST_LOG(warning) << "ReorderApps: Encountered a non-string UUID in the 'order' array. Skipping this entry.";
+-          continue;
+-        }
+-        std::string target_uuid = uuid_json_value.get<std::string>();
+-        bool found_match_for_ordered_uuid = false;
+-
+-        // Find the first unmoved app in the original list that matches the current target_uuid.
+-        for (size_t i = 0; i < original_apps_list.size(); ++i) {
+-          if (item_moved[i]) {
+-            continue; // This specific app object has already been placed.
+-          }
+-
+-          const auto& app_item = original_apps_list[i];
+-          // Ensure the app item is an object and has a UUID to match against.
+-          if (app_item.is_object() && app_item.contains("uuid") && app_item["uuid"].is_string()) {
+-            if (app_item["uuid"].get<std::string>() == target_uuid) {
+-              reordered_apps_list.push_back(app_item); // Add the found app object to the new list.
+-              item_moved[i] = true;                    // Mark this specific object as moved.
+-              found_match_for_ordered_uuid = true;
+-              break; // Found an app for this UUID, move to the next UUID in the 'order' array.
+-            }
+-          }
+-        }
+-
+-        if (!found_match_for_ordered_uuid) {
+-          // This means a UUID specified in the 'order' array was not found in the original_apps_list
+-          // among the currently available (unmoved) app objects.
+-          // Per instruction "If the uuid is missing from the original json file, omit it."
+-          BOOST_LOG(debug) << "ReorderApps: UUID '" << target_uuid << "' from 'order' array not found in available apps list or its matching app was already processed. Omitting.";
+-        }
+-      }
+-
+-      // Phase 2: Append any remaining apps from the original list that were not explicitly ordered.
+-      // These are app objects that were not marked 'item_moved' in Phase 1.
+-      for (size_t i = 0; i < original_apps_list.size(); ++i) {
+-        if (!item_moved[i]) {
+-          reordered_apps_list.push_back(original_apps_list[i]);
++      return true;
++    }
++
++    bool valid_display_mode(const std::string &value) {
++      if (value.empty()) return true;
++      if (value.size() > 32) return false;
++      size_t x1 = value.find('x');
++      if (x1 == std::string::npos || x1 == 0) return false;
++      size_t x2 = value.find('x', x1 + 1);
++      if (x2 == std::string::npos || x2 == x1 + 1 || x2 + 1 >= value.size()) return false;
++      if (value.find('x', x2 + 1) != std::string::npos) return false;
++      auto is_digits = [](std::string_view sv) {
++        return !sv.empty() && std::all_of(sv.begin(), sv.end(), [](unsigned char c) { return std::isdigit(c) != 0; });
++      };
++      const std::string_view sv(value);
++      const auto w_sv = sv.substr(0, x1);
++      const auto h_sv = sv.substr(x1 + 1, x2 - x1 - 1);
++      const auto f_sv = sv.substr(x2 + 1);
++      if (!is_digits(w_sv) || !is_digits(h_sv)) return false;
++      int dots = 0;
++      for (unsigned char c : f_sv) {
++        if (c == '.') {
++          if (++dots > 1) return false;
++        } else if (!std::isdigit(c)) {
++          return false;
+         }
+       }
+-
+-      // Update the fileTree with the new, reordered list of apps.
+-      fileTree["apps"] = reordered_apps_list;
+-
+-      // Write the modified fileTree back to the apps configuration file.
+-      file_handler::write_file(config::stream.file_apps.c_str(), fileTree.dump(4));
+-
+-      // Notify relevant parts of the system that the apps configuration has changed.
+-      proc::refresh(config::stream.file_apps);
+-
+-      output_tree["status"] = true;
+-      send_response(response, output_tree);
+-    } catch (std::exception &e) {
+-      BOOST_LOG(warning) << "ReorderApps: "sv << e.what();
+-      bad_request(response, request, e.what());
+-    }
+-  }
+-
+-  /**
+-   * @brief Delete an application.
+-   * @param response The HTTP response object.
+-   * @param request The HTTP request object.
+-   *
+-   * @api_examples{/api/apps/delete | POST| { uuid: 'aaaa-bbbb' }}
+-   */
+-  void deleteApp(resp_https_t response, req_https_t request) {
+-    if (!validateContentType(response, request, "application/json") || !authenticate(response, request)) {
+-      return;
+-    }
+-
+-    print_req(request);
+-
+-    try {
+-      std::stringstream ss;
+-      ss << request->content.rdbuf();
+-      nlohmann::json input_tree = nlohmann::json::parse(ss.str());
+-
+-      // Check for required uuid field in body
+-      if (!input_tree.contains("uuid") || !input_tree["uuid"].is_string()) {
+-        bad_request(response, request, "Missing or invalid uuid in request body");
+-        return;
+-      }
+-      auto uuid = input_tree["uuid"].get<std::string>();
+-
+-      // Read the apps file into a nlohmann::json object.
+-      std::string content = file_handler::read_file(config::stream.file_apps.c_str());
+-      nlohmann::json fileTree = nlohmann::json::parse(content);
+-
+-      // Remove any app with the matching uuid directly from the "apps" array.
+-      if (fileTree.contains("apps") && fileTree["apps"].is_array()) {
+-        auto& apps = fileTree["apps"];
+-        apps.erase(
+-          std::remove_if(apps.begin(), apps.end(), [&uuid](const nlohmann::json& app) {
+-            return app.value("uuid", "") == uuid;
+-          }),
+-          apps.end()
+-        );
+-      }
+-
+-      // Write the updated JSON back to the file.
+-      file_handler::write_file(config::stream.file_apps.c_str(), fileTree.dump(4));
+-      proc::refresh(config::stream.file_apps);
+-
+-      // Prepare and send the response.
+-      nlohmann::json outputTree;
+-      outputTree["status"] = true;
+-      send_response(response, outputTree);
+-    }
+-    catch (std::exception &e) {
+-      BOOST_LOG(warning) << "DeleteApp: "sv << e.what();
+-      bad_request(response, request, e.what());
+-    }
+-  }
+-
+-  /**
+-   * @brief Get the list of paired clients.
+-   * @param response The HTTP response object.
+-   * @param request The HTTP request object.
+-   *
+-   * @api_examples{/api/clients/list| GET| null}
+-   */
+-  void getClients(resp_https_t response, req_https_t request) {
+-    if (!authenticate(response, request)) {
+-      return;
++      if (f_sv.front() == '.' || f_sv.back() == '.') return false;
++      const long w = std::strtol(std::string(w_sv).c_str(), nullptr, 10);
++      const long h = std::strtol(std::string(h_sv).c_str(), nullptr, 10);
++      const double fps = std::strtod(std::string(f_sv).c_str(), nullptr);
++      return w >= 1 && w <= 16384 && h >= 1 && h <= 16384 && fps >= 1.0 && fps <= 1000.0;
+     }
+ 
+-    print_req(request);
+-
+-    nlohmann::json named_certs = nvhttp::get_all_clients();
+-    nlohmann::json output_tree;
+-    output_tree["named_certs"] = named_certs;
++    bool virtual_display_driver_ready() {
+ #ifdef _WIN32
+-    output_tree["platform"] = "windows";
++      return proc::vDisplayDriverStatus == VDISPLAY::DRIVER_STATUS::OK;
++#else
++      return false;
+ #endif
+-    output_tree["status"] = true;
+-    send_response(response, output_tree);
+-  }
+-
+-  /**
+-   * @brief Update client information.
+-   * @param response The HTTP response object.
+-   * @param request The HTTP request object.
+-   *
+-   * The body for the POST request should be JSON serialized in the following format:
+-   * @code{.json}
+-   * {
+-   *   "uuid": "<uuid>",
+-   *   "name": "<Friendly Name>",
+-   *   "display_mode": "1920x1080x59.94",
+-   *   "do": [ { "cmd": "<command>", "elevated": false }, ... ],
+-   *   "undo": [ { "cmd": "<command>", "elevated": false }, ... ],
+-   *   "perm": <uint32_t>
+-   * }
+-   * @endcode
+-   */
+-  void updateClient(resp_https_t response, req_https_t request) {
+-    if (!validateContentType(response, request, "application/json") || !authenticate(response, request)) {
+-      return;
+     }
+ 
+-    print_req(request);
+-
+-    std::stringstream ss;
+-    ss << request->content.rdbuf();
+-    try {
+-      nlohmann::json input_tree = nlohmann::json::parse(ss.str());
+-      nlohmann::json output_tree;
+-      std::string uuid = input_tree.value("uuid", "");
+-      std::string name = input_tree.value("name", "");
+-      std::string display_mode = input_tree.value("display_mode", "");
+-      bool enable_legacy_ordering = input_tree.value("enable_legacy_ordering", true);
+-      bool allow_client_commands = input_tree.value("allow_client_commands", true);
+-      bool always_use_virtual_display = input_tree.value("always_use_virtual_display", false);
+-      auto do_cmds = nvhttp::extract_command_entries(input_tree, "do");
+-      auto undo_cmds = nvhttp::extract_command_entries(input_tree, "undo");
+-      auto perm = static_cast<crypto::PERM>(input_tree.value("perm", static_cast<uint32_t>(crypto::PERM::_no)) & static_cast<uint32_t>(crypto::PERM::_all));
+-      output_tree["status"] = nvhttp::update_device_info(
+-        uuid,
+-        name,
+-        display_mode,
+-        do_cmds,
+-        undo_cmds,
+-        perm,
+-        enable_legacy_ordering,
+-        allow_client_commands,
+-        always_use_virtual_display
+-      );
+-      send_response(response, output_tree);
+-    } catch (std::exception &e) {
+-      BOOST_LOG(warning) << "Update Client: "sv << e.what();
+-      bad_request(response, request, e.what());
++    json encoder_json(const config::managed_config_snapshot_t &snap) {
++      return {
++        {"nvenc_preset", snap.nvenc_preset},
++        {"nvenc_twopass", snap.nvenc_twopass},
++        {"nvenc_spatial_aq", snap.nvenc_spatial_aq},
++        {"nvenc_latency_over_power", snap.nvenc_latency_over_power},
++        {"nvenc_vbv_increase", snap.nvenc_vbv_increase},
++        {"amd_usage", snap.amd_usage},
++        {"amd_quality", snap.amd_quality},
++        {"amd_preanalysis", snap.amd_preanalysis},
++        {"amd_vbaq", snap.amd_vbaq},
++        {"qsv_preset", snap.qsv_preset}
++      };
+     }
+-  }
+ 
+-  /**
+-   * @brief Unpair a client.
+-   * @param response The HTTP response object.
+-   * @param request The HTTP request object.
+-   *
+-   * The body for the POST request should be JSON serialized in the following format:
+-   * @code{.json}
+-   * {
+-   *  "uuid": "<uuid>"
+-   * }
+-   * @endcode
+-   *
+-   * @api_examples{/api/clients/unpair| POST| {"uuid":"1234"}}
+-   */
+-  void unpair(resp_https_t response, req_https_t request) {
+-    if (!validateContentType(response, request, "application/json") || !authenticate(response, request)) {
+-      return;
++    json config_json(const config::managed_config_snapshot_t &snap) {
++      return {
++        {"status", true},
++        {"host_name", snap.host_name},
++        {"lan_encryption_mode", snap.lan_encryption_mode},
++        {"wan_encryption_mode", snap.wan_encryption_mode},
++        {"fec_percentage", snap.fec_percentage},
++        {"display_mode", snap.display_mode},
++        {"isolated_virtual_display_option", snap.isolated_virtual_display_option},
++        {"dd_configuration_option", snap.dd_configuration_option},
++        {"dd_config_revert_on_disconnect", snap.dd_config_revert_on_disconnect},
++        {"virtual_display_driver_ready", virtual_display_driver_ready()},
++        {"encoder_profile", snap.encoder_profile},
++        {"encoder", encoder_json(snap)}
++      };
+     }
+ 
+-    print_req(request);
++    struct Session {
++      std::string authority;
++      std::string bearer;
++      Clock::time_point expiry {};
++      bool diagnostic;
++      std::function<void()> request_shutdown;
++
++      void handle(Response res, Request req) {
++        if (req->remote_endpoint().address().to_string() != "127.0.0.1" ||
++            !header(req, "Host", authority) || req->header.count("Origin") ||
++            req->header.count("Transfer-Encoding") || req->header.count("Content-Length") > 1 ||
++            !req->query_string.empty()) return reply(res, Code::client_error_forbidden);
++        try {
++          const bool login = req->path == "/api/login";
++          if (!login) {
++            auto it = req->header.find("Authorization");
++            if (Clock::now() >= expiry || req->header.count("Authorization") != 1 ||
++                it->second.size() != bearer.size() ||
++                CRYPTO_memcmp(it->second.data(), bearer.data(), bearer.size()) != 0)
++              return reply(res, Code::client_error_unauthorized);
++          }
++          const auto text = req->content.string();
++          if (req->method == "GET") {
++            if (!text.empty()) return reply(res, Code::client_error_bad_request);
++            if (req->path == "/api/config") {
++              return reply(res, Code::success_ok, config_json(config::get_managed_config_snapshot()));
++            }
++            if (req->path == "/api/clients/list") {
++              return reply(res, Code::success_ok, {{"status", true}, {"named_certs", nvhttp::get_all_clients()}});
++            }
++            if (req->path == "/api/apps") {
++              const auto snap = proc::proc.snapshot();
++              auto apps = json::array();
++              for (const auto &app : snap.apps) {
++                apps.push_back({{"id", app.id}, {"uuid", app.uuid}, {"name", app.name}});
++              }
++              const int active_sessions = diagnostic ? 0 : rtsp_stream::session_count();
++              const std::string session_state = !snap.running ? "idle" : (snap.paused ? "paused" : "running");
++              const std::string current_app = snap.current_app_id > 0 ? std::to_string(snap.current_app_id) : std::string();
++              return reply(res, Code::success_ok, {
++                {"status", true},
++                {"apps", apps},
++                {"current_app", current_app},
++                {"current_app_id", snap.current_app_id},
++                {"current_app_uuid", snap.current_app_uuid},
++                {"current_app_name", snap.current_app_name},
++                {"running", snap.running},
++                {"paused", snap.paused},
++                {"session_state", session_state},
++                {"active_sessions", active_sessions}
++              });
++            }
++            return reply(res, Code::client_error_not_found);
++          }
+ 
+-    std::stringstream ss;
+-    ss << request->content.rdbuf();
+-    try {
+-      nlohmann::json input_tree = nlohmann::json::parse(ss.str());
+-      nlohmann::json output_tree;
+-      std::string uuid = input_tree.value("uuid", "");
+-      output_tree["status"] = nvhttp::unpair_client(uuid);
+-      send_response(response, output_tree);
+-    } catch (std::exception &e) {
+-      BOOST_LOG(warning) << "Unpair: "sv << e.what();
+-      bad_request(response, request, e.what());
+-    }
+-  }
++          if (req->method != "POST" || !header(req, "Content-Type", "application/json") ||
++              text.size() > 4096) return reply(res, Code::client_error_bad_request);
++          // Count keys before the JSON object coalesces duplicate names.
++          size_t root_keys = 0;
++          auto input = json::parse(text, [&](int depth, json::parse_event_t event, json &) {
++            if (depth == 1 && event == json::parse_event_t::key) ++root_keys;
++            return true;
++          });
++          if (!input.is_object()) return reply(res, Code::client_error_bad_request);
++
++          if (login && input.empty()) {
++            unsigned char bytes[32];
++            if (RAND_bytes(bytes, sizeof(bytes)) != 1) throw std::runtime_error("RNG");
++            std::string token;
++            constexpr char hex[] = "0123456789abcdef";
++            for (auto c : bytes) {
++              token += hex[c >> 4];
++              token += hex[c & 15];
++            }
++            bearer = "Bearer " + token;
++            expiry = Clock::now() + std::chrono::seconds(60);
++            return reply(res, Code::success_ok, {{"status", true}, {"token", token}, {"expires_in", 60}});
++          }
+ 
+-  /**
+-   * @brief Unpair all clients.
+-   * @param response The HTTP response object.
+-   * @param request The HTTP request object.
+-   *
+-   * @api_examples{/api/clients/unpair-all| POST| null}
+-   */
+-  void unpairAll(resp_https_t response, req_https_t request) {
+-    if (!validateContentType(response, request, "application/json") || !authenticate(response, request)) {
+-      return;
+-    }
++          if (req->path == "/api/shutdown" && input.empty()) {
++            return reply_and_then(res, Code::success_ok, {{"status", true}, {"draining", true}}, request_shutdown);
++          }
+ 
+-    print_req(request);
++          if (req->path == "/api/config/display") {
++            if (input.size() != 1 || !input.contains("mode") || !input.at("mode").is_string()) {
++              return reply(res, Code::client_error_bad_request);
++            }
++            const auto mode = input.at("mode").get<std::string>();
++            const auto rc = config::set_display_mode(mode);
++            if (rc == config::config_update_status_e::invalid_value) {
++              return reply(res, Code::client_error_bad_request);
++            }
++            if (rc == config::config_update_status_e::io_error) {
++              return reply(res, Code::server_error_internal_server_error);
++            }
++            const auto snap = config::get_managed_config_snapshot();
++            return reply(res, Code::success_ok, {
++              {"status", true},
++              {"display_mode", snap.display_mode},
++              {"isolated_virtual_display_option", snap.isolated_virtual_display_option},
++              {"dd_configuration_option", snap.dd_configuration_option},
++              {"dd_config_revert_on_disconnect", snap.dd_config_revert_on_disconnect},
++              {"virtual_display_driver_ready", virtual_display_driver_ready()}
++            });
++          }
+ 
+-    nvhttp::erase_all_clients();
+-    proc::proc.terminate();
+-    nlohmann::json output_tree;
+-    output_tree["status"] = true;
+-    send_response(response, output_tree);
+-  }
++          if (req->path == "/api/config/fec") {
++            if (root_keys != 1 || !input.contains("fec_percentage")) {
++              return reply(res, Code::client_error_bad_request);
++            }
++            const auto &value = input.at("fec_percentage");
++            if (!value.is_number_unsigned() || value.get<uint64_t>() > INT_MAX) {
++              return reply(res, Code::client_error_bad_request);
++            }
++            const int pct = value.get<int>();
++            const auto rc = config::set_fec_percentage(pct);
++            if (rc == config::config_update_status_e::invalid_value) {
++              return reply(res, Code::client_error_bad_request);
++            }
++            if (rc == config::config_update_status_e::io_error) {
++              return reply(res, Code::server_error_internal_server_error);
++            }
++            return reply(res, Code::success_ok, {{"status", true}, {"fec_percentage", pct}});
++          }
+ 
+-  /**
+-   * @brief Get the configuration settings.
+-   * @param response The HTTP response object.
+-   * @param request The HTTP request object.
+-   */
+-  void getConfig(resp_https_t response, req_https_t request) {
+-    if (!authenticate(response, request)) {
+-      return;
+-    }
++          if (req->path == "/api/config/encoder") {
++            if (root_keys != 1 || !input.contains("profile") || !input.at("profile").is_string()) {
++              return reply(res, Code::client_error_bad_request);
++            }
++            const auto profile = input.at("profile").get<std::string>();
++            const auto rc = config::set_encoder_profile(profile);
++            if (rc == config::config_update_status_e::invalid_value) {
++              return reply(res, Code::client_error_bad_request);
++            }
++            if (rc == config::config_update_status_e::io_error) {
++              return reply(res, Code::server_error_internal_server_error);
++            }
++            const auto snap = config::get_managed_config_snapshot();
++            return reply(res, Code::success_ok, {
++              {"status", true},
++              {"encoder_profile", snap.encoder_profile},
++              {"encoder", encoder_json(snap)}
++            });
++          }
+ 
+-    print_req(request);
++          if (req->path == "/api/apps/close" && input.empty()) {
++            if (!diagnostic) {
++              rtsp_stream::terminate_sessions();
++            }
++            proc::proc.terminate(false, false);
++            return reply(res, Code::success_ok, {{"status", true}});
++          }
+ 
+-    nlohmann::json output_tree;
+-    output_tree["status"] = true;
+-    output_tree["platform"] = SUNSHINE_PLATFORM;
+-    output_tree["version"] = PROJECT_VERSION;
+-#ifdef _WIN32
+-    output_tree["vdisplayStatus"] = (int)proc::vDisplayDriverStatus;
+-#endif
+-    auto vars = config::parse_config(file_handler::read_file(config::sunshine.config_file.c_str()));
+-    for (auto &[name, value] : vars) {
+-      output_tree[name] = value;
+-    }
+-    send_response(response, output_tree);
+-  }
++          if (req->path == "/api/pin" && input.size() == 2) {
++            auto pin = input.at("pin").get<std::string>();
++            auto name = input.at("name").get<std::string>();
++            if (pin.size() != 4 || pin.find_first_not_of("0123456789") != std::string::npos || !printable(name))
++              return reply(res, Code::client_error_bad_request);
++            const bool ok = nvhttp::pin(pin, name);
++            return reply(res, Code::success_ok, {{"status", ok}});
++          }
+ 
+-  /**
+-   * @brief Get the locale setting.
+-   * @param response The HTTP response object.
+-   * @param request The HTTP request object.
+-   *
+-   * @api_examples{/api/configLocale| GET| null}
+-   */
+-  void getLocale(resp_https_t response, req_https_t request) {
+-    print_req(request);
++          if (!input.contains("uuid") || !input.at("uuid").is_string()) {
++            return reply(res, Code::client_error_bad_request);
++          }
++          auto id = input.at("uuid").get<std::string>();
++          if (!valid_uuid(id)) return reply(res, Code::client_error_bad_request);
+ 
+-    nlohmann::json output_tree;
+-    output_tree["status"] = true;
+-    output_tree["locale"] = config::sunshine.locale;
+-    send_response(response, output_tree);
+-  }
++          if (req->path == "/api/clients/unpair" && input.size() == 1) {
++            const auto rc = nvhttp::unpair_client_ex(id);
++            if (rc == nvhttp::state_op_status_e::io_error) {
++              return reply(res, Code::server_error_internal_server_error);
++            }
++            return reply(res, Code::success_ok, {{"status", rc == nvhttp::state_op_status_e::ok}});
++          }
+ 
+-  /**
+-   * @brief Save the configuration settings.
+-   * @param response The HTTP response object.
+-   * @param request The HTTP request object.
+-   * The body for the post request should be JSON serialized in the following format:
+-   * @code{.json}
+-   * {
+-   *   "key": "value"
+-   * }
+-   * @endcode
+-   *
+-   * @attention{It is recommended to ONLY save the config settings that differ from the default behavior.}
+-   *
+-   * @api_examples{/api/config| POST| {"key":"value"}}
+-   */
+-  void saveConfig(resp_https_t response, req_https_t request) {
+-    if (!validateContentType(response, request, "application/json") || !authenticate(response, request)) {
+-      return;
+-    }
++          if (req->path == "/api/clients/disconnect" && input.size() == 1) {
++            const bool ok = !diagnostic && nvhttp::find_and_stop_session(id, true);
++            return reply(res, Code::success_ok, {{"status", ok}});
++          }
+ 
+-    print_req(request);
++          if (req->path == "/api/clients/update") {
++            if (input.size() < 2) return reply(res, Code::client_error_bad_request);
++            nvhttp::device_update_t patch {};
++            size_t matched = 0;
++            for (const auto &[key, val] : input.items()) {
++              if (key == "uuid") {
++                continue;
++              } else if (key == "name") {
++                if (!val.is_string()) return reply(res, Code::client_error_bad_request);
++                auto name = val.get<std::string>();
++                if (!printable(name)) return reply(res, Code::client_error_bad_request);
++                patch.name = std::move(name);
++                ++matched;
++              } else if (key == "perm") {
++                if (!val.is_number_unsigned() ||
++                    (val.get<uint64_t>() & ~static_cast<uint64_t>(crypto::PERM::capture))) {
++                  return reply(res, Code::client_error_bad_request);
++                }
++                patch.perm = static_cast<crypto::PERM>(val.get<uint32_t>());
++                ++matched;
++              } else if (key == "display_mode") {
++                if (!val.is_string()) return reply(res, Code::client_error_bad_request);
++                auto dm = val.get<std::string>();
++                if (!valid_display_mode(dm)) return reply(res, Code::client_error_bad_request);
++                patch.display_mode = std::move(dm);
++                ++matched;
++              } else if (key == "enable_legacy_ordering") {
++                if (!val.is_boolean()) return reply(res, Code::client_error_bad_request);
++                patch.enable_legacy_ordering = val.get<bool>();
++                ++matched;
++              } else if (key == "always_use_virtual_display") {
++                if (!val.is_boolean()) return reply(res, Code::client_error_bad_request);
++                patch.always_use_virtual_display = val.get<bool>();
++                ++matched;
++              } else {
++                return reply(res, Code::client_error_bad_request);
++              }
++            }
++            if (matched == 0) return reply(res, Code::client_error_bad_request);
+ 
+-    std::stringstream ss;
+-    ss << request->content.rdbuf();
+-    try {
+-      // TODO: Input Validation
+-      std::stringstream config_stream;
+-      nlohmann::json output_tree;
+-      nlohmann::json input_tree = nlohmann::json::parse(ss);
+-      for (const auto &[k, v] : input_tree.items()) {
+-        if (v.is_null() || (v.is_string() && v.get<std::string>().empty())) {
+-          continue;
+-        }
++            json updated_client;
++            const auto rc = nvhttp::update_device_info(id, patch, &updated_client);
++            if (rc == nvhttp::state_op_status_e::io_error) {
++              return reply(res, Code::server_error_internal_server_error);
++            }
++            if (rc == nvhttp::state_op_status_e::not_found) {
++              return reply(res, Code::success_ok, {{"status", false}});
++            }
++            return reply(res, Code::success_ok, {{"status", true}, {"client", updated_client}});
++          }
+ 
+-        // v.dump() will dump valid json, which we do not want for strings in the config right now
+-        // we should migrate the config file to straight json and get rid of all this nonsense
+-        config_stream << k << " = " << (v.is_string() ? v.get<std::string>() : v.dump()) << std::endl;
++          return reply(res, Code::client_error_bad_request);
++        } catch (const std::exception &) {
++          reply(res, Code::client_error_bad_request);
++        }
+       }
+-      file_handler::write_file(config::sunshine.config_file.c_str(), config_stream.str());
+-      output_tree["status"] = true;
+-      send_response(response, output_tree);
+-    } catch (std::exception &e) {
+-      BOOST_LOG(warning) << "SaveConfig: "sv << e.what();
+-      bad_request(response, request, e.what());
+-    }
+-  }
+-
+-  /**
+-   * @brief Upload a cover image.
+-   * @param response The HTTP response object.
+-   * @param request The HTTP request object.
+-   *
+-   * @api_examples{/api/covers/upload| POST| {"key":"igdb_1234","url":"https://images.igdb.com/igdb/image/upload/t_cover_big_2x/abc123.png"}}
+-   */
+-  void uploadCover(resp_https_t response, req_https_t request) {
+-    if (!validateContentType(response, request, "application/json") || !authenticate(response, request)) {
+-      return;
+-    }
+-
+-    std::stringstream ss;
++    };
+ 
+-    ss << request->content.rdbuf();
+-    try {
+-      nlohmann::json input_tree = nlohmann::json::parse(ss.str());
+-      nlohmann::json output_tree;
+-      std::string key = input_tree.value("key", "");
+-      if (key.empty()) {
+-        bad_request(response, request, "Cover key is required");
+-        return;
++    std::string trim_ascii(std::string s) {
++      while (!s.empty() && (s.back() == '\r' || s.back() == '\n' || s.back() == ' ' || s.back() == '\t')) {
++        s.pop_back();
+       }
+-      std::string url = input_tree.value("url", "");
+-      const std::string coverdir = platf::appdata().string() + "/covers/";
+-      file_handler::make_directory(coverdir);
+-      std::string path = coverdir + http::url_escape(key) + ".png";
+-      if (!url.empty()) {
+-        if (http::url_get_host(url) != "images.igdb.com") {
+-          bad_request(response, request, "Only images.igdb.com is allowed");
+-          return;
+-        }
+-        if (!http::download_file(url, path)) {
+-          bad_request(response, request, "Failed to download cover");
+-          return;
+-        }
+-      } else {
+-        auto data = SimpleWeb::Crypto::Base64::decode(input_tree.value("data", ""));
+-        std::ofstream imgfile(path);
+-        imgfile.write(data.data(), static_cast<int>(data.size()));
++      size_t start = 0;
++      while (start < s.size() && (s[start] == ' ' || s[start] == '\t')) {
++        ++start;
+       }
+-      output_tree["status"] = true;
+-      output_tree["path"] = path;
+-      send_response(response, output_tree);
+-    } catch (std::exception &e) {
+-      BOOST_LOG(warning) << "UploadCover: "sv << e.what();
+-      bad_request(response, request, e.what());
+-    }
+-  }
+-
+-  /**
+-   * @brief Get the logs from the log file.
+-   * @param response The HTTP response object.
+-   * @param request The HTTP request object.
+-   *
+-   * @api_examples{/api/logs| GET| null}
+-   */
+-  void getLogs(resp_https_t response, req_https_t request) {
+-    if (!authenticate(response, request)) {
+-      return;
++      return s.substr(start);
+     }
+ 
+-    print_req(request);
+-    std::string content = file_handler::read_file(config::sunshine.log_file.c_str());
+-    SimpleWeb::CaseInsensitiveMultimap headers;
+-    std::string contentType = "text/plain";
+-  #ifdef _WIN32
+-    contentType += "; charset=";
+-    contentType += currentCodePageToCharset();
+-  #endif
+-    headers.emplace("Content-Type", contentType);
+-    headers.emplace("X-Frame-Options", "DENY");
+-    headers.emplace("Content-Security-Policy", "frame-ancestors 'none';");
+-    response->write(SimpleWeb::StatusCode::success_ok, content, headers);
+-  }
+-
+-  /**
+-   * @brief Update existing credentials.
+-   * @param response The HTTP response object.
+-   * @param request The HTTP request object.
+-   *
+-   * The body for the POST request should be JSON serialized in the following format:
+-   * @code{.json}
+-   * {
+-   *   "currentUsername": "Current Username",
+-   *   "currentPassword": "Current Password",
+-   *   "newUsername": "New Username",
+-   *   "newPassword": "New Password",
+-   *   "confirmNewPassword": "Confirm New Password"
+-   * }
+-   * @endcode
+-   *
+-   * @api_examples{/api/password| POST| {"currentUsername":"admin","currentPassword":"admin","newUsername":"admin","newPassword":"admin","confirmNewPassword":"admin"}}
+-   */
+-  void savePassword(resp_https_t response, req_https_t request) {
+-    if ((!config::sunshine.username.empty() && !authenticate(response, request)) || !validateContentType(response, request, "application/json"))
+-      return;
+-    print_req(request);
+-    std::vector<std::string> errors;
+-    std::stringstream ss;
+-    ss << request->content.rdbuf();
+-    try {
+-      nlohmann::json input_tree = nlohmann::json::parse(ss.str());
+-      nlohmann::json output_tree;
+-      std::string username = input_tree.value("currentUsername", "");
+-      std::string newUsername = input_tree.value("newUsername", "");
+-      std::string password = input_tree.value("currentPassword", "");
+-      std::string newPassword = input_tree.value("newPassword", "");
+-      std::string confirmPassword = input_tree.value("confirmNewPassword", "");
+-      if (newUsername.empty())
+-        newUsername = username;
+-      if (newUsername.empty()) {
+-        errors.push_back("Invalid Username");
+-      } else {
+-        auto hash = util::hex(crypto::hash(password + config::sunshine.salt)).to_string();
+-        if (config::sunshine.username.empty() ||
+-            (boost::iequals(username, config::sunshine.username) && hash == config::sunshine.password)) {
+-          if (newPassword.empty() || newPassword != confirmPassword)
+-            errors.push_back("Password Mismatch");
+-          else {
+-            http::save_user_creds(config::sunshine.credentials_file, newUsername, newPassword);
+-            http::reload_user_creds(config::sunshine.credentials_file);
+-            sessionCookie.clear(); // force re-login
+-            output_tree["status"] = true;
+-          }
++    int serve(const fs::path &dir, unsigned short port, bool diagnostic) {
++      auto stop = mail::man->event<bool>(mail::shutdown);
++      auto trigger_shutdown = [diagnostic, stop]() {
++        if (diagnostic) {
++          stop->raise(true);
+         } else {
+-          errors.push_back("Invalid Current Credentials");
++          lifetime::request_graceful_shutdown(0);
+         }
+-      }
+-      if (!errors.empty()) {
+-        std::string error = std::accumulate(errors.begin(), errors.end(), std::string(),
+-                                              [](const std::string &a, const std::string &b) {
+-                                                return a.empty() ? b : a + ", " + b;
+-                                              });
+-        bad_request(response, request, error);
+-        return;
+-      }
+-      send_response(response, output_tree);
+-    } catch (std::exception &e) {
+-      BOOST_LOG(warning) << "SavePassword: "sv << e.what();
+-      bad_request(response, request, e.what());
+-    }
+-  }
+-
+-  /**
+-   * @brief Get a one-time password (OTP).
+-   * @param response The HTTP response object.
+-   * @param request The HTTP request object.
+-   *
+-   * @api_examples{/api/otp| GET| null}
+-   */
+-  void getOTP(resp_https_t response, req_https_t request) {
+-    if (!validateContentType(response, request, "application/json") || !authenticate(response, request)) {
+-      return;
+-    }
+-
+-    print_req(request);
+-
+-    nlohmann::json output_tree;
+-    try {
+-      std::stringstream ss;
+-      ss << request->content.rdbuf();
+-      nlohmann::json input_tree = nlohmann::json::parse(ss.str());
+-
+-      std::string passphrase = input_tree.value("passphrase", "");
+-      if (passphrase.empty())
+-        throw std::runtime_error("Passphrase not provided!");
+-      if (passphrase.size() < 4)
+-        throw std::runtime_error("Passphrase too short!");
+-
+-      std::string deviceName = input_tree.value("deviceName", "");
+-      output_tree["otp"] = nvhttp::request_otp(passphrase, deviceName);
+-      output_tree["ip"] = platf::get_local_ip_for_gateway();
+-      output_tree["name"] = config::nvhttp.sunshine_name;
+-      output_tree["status"] = true;
+-      output_tree["message"] = "OTP created, effective within 3 minutes.";
+-      send_response(response, output_tree);
+-    } catch (std::exception &e) {
+-      BOOST_LOG(warning) << "OTP creation failed: "sv << e.what();
+-      bad_request(response, request, e.what());
+-    }
+-  }
+-
+-  /**
+-   * @brief Send a PIN code to the host.
+-   * @param response The HTTP response object.
+-   * @param request The HTTP request object.
+-   *
+-   * The body for the POST request should be JSON serialized in the following format:
+-   * @code{.json}
+-   * {
+-   *   "pin": "<pin>",
+-   *   "name": "Friendly Client Name"
+-   * }
+-   * @endcode
+-   *
+-   * @api_examples{/api/pin| POST| {"pin":"1234","name":"My PC"}}
+-   */
+-  void savePin(resp_https_t response, req_https_t request) {
+-    if (!validateContentType(response, request, "application/json") || !authenticate(response, request)) {
+-      return;
+-    }
+-
+-    print_req(request);
+-
+-    try {
+-      std::stringstream ss;
+-      ss << request->content.rdbuf();
+-      nlohmann::json input_tree = nlohmann::json::parse(ss.str());
+-      nlohmann::json output_tree;
+-      std::string pin = input_tree.value("pin", "");
+-      std::string name = input_tree.value("name", "");
+-      output_tree["status"] = nvhttp::pin(pin, name);
+-      send_response(response, output_tree);
+-    } catch (std::exception &e) {
+-      BOOST_LOG(warning) << "SavePin: "sv << e.what();
+-      bad_request(response, request, e.what());
+-    }
+-  }
+-
+-  /**
+-   * @brief Reset the display device persistence.
+-   * @param response The HTTP response object.
+-   * @param request The HTTP request object.
+-   *
+-   * @api_examples{/api/reset-display-device-persistence| POST| null}
+-   */
+-  void resetDisplayDevicePersistence(resp_https_t response, req_https_t request) {
+-    if (!validateContentType(response, request, "application/json") || !authenticate(response, request)) {
+-      return;
+-    }
+-
+-    print_req(request);
+-
+-    nlohmann::json output_tree;
+-    output_tree["status"] = display_device::reset_persistence();
+-    send_response(response, output_tree);
+-  }
+-
+-  /**
+-   * @brief Restart Apollo.
+-   * @param response The HTTP response object.
+-   * @param request The HTTP request object.
+-   *
+-   * @api_examples{/api/restart| POST| null}
+-   */
+-  void restart(resp_https_t response, req_https_t request) {
+-    if (!validateContentType(response, request, "application/json") || !authenticate(response, request)) {
+-      return;
+-    }
+-
+-    print_req(request);
+-
+-    proc::proc.terminate();
+-
+-    // We may not return from this call
+-    platf::restart();
+-  }
+-
+-  /**
+-   * @brief Quit Apollo.
+-   * @param response The HTTP response object.
+-   * @param request The HTTP request object.
+-   *
+-   * On Windows, if running in a service, a special shutdown code is returned.
+-   */
+-  void quit(resp_https_t response, req_https_t request) {
+-    if (!authenticate(response, request)) {
+-      return;
+-    }
++      };
+ 
+-    print_req(request);
++      try {
++        Management server(dir);
++        server.config.address = "127.0.0.1";
++        server.config.port = port;
++        server.config.reuse_address = false;
++        server.config.thread_pool_size = 1;
++        server.config.timeout_request = 5;
++        server.config.timeout_content = 5;
++        server.config.max_request_streambuf_size = 8192;
++        Session session {"127.0.0.1:" + std::to_string(port), {}, {}, diagnostic, trigger_shutdown};
++        auto handle = [&](Response res, Request req) { session.handle(res, req); };
++        for (auto path : {"config", "clients/list", "apps"})
++          server.resource[std::string("^/api/") + path + "$"]["GET"] = handle;
++        for (auto path : {"login", "shutdown", "config/display", "config/encoder", "config/fec", "pin",
++                          "clients/update", "clients/unpair", "clients/disconnect", "apps/close"})
++          server.resource[std::string("^/api/") + path + "$"]["POST"] = handle;
++        for (auto method : {"GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"})
++          server.default_resource[method] = [](Response res, Request) { reply(res, Code::client_error_not_found); };
++
++        std::promise<bool> listening;
++        auto ready = listening.get_future();
++        std::thread worker([&] {
++          bool started = false;
++          try {
++            server.start([&](unsigned short) {
++              started = true;
++              listening.set_value(true);
++            });
++          } catch (...) {
++            if (!started) listening.set_value(false);
++            trigger_shutdown();
++          }
++        });
+ 
+-    BOOST_LOG(warning) << "Requested quit from config page!"sv;
++        auto running = ready.get();
++        std::mutex watcher_mutex;
++        std::condition_variable watcher_cv;
++        bool watcher_stop = false;
++        std::thread stdin_watcher;
+ 
+-    proc::proc.terminate();
++        if (running) {
++          if (diagnostic) {
++            std::cout << "ready" << std::endl;
++          }
+ 
+ #ifdef _WIN32
+-    if (GetConsoleWindow() == NULL) {
+-      lifetime::exit_sunshine(ERROR_SHUTDOWN_IN_PROGRESS, true);
+-    } else
++          HANDLE h_stdin = GetStdHandle(STD_INPUT_HANDLE);
++          const DWORD stdin_type = (h_stdin && h_stdin != INVALID_HANDLE_VALUE) ? GetFileType(h_stdin) : FILE_TYPE_UNKNOWN;
++          if (stdin_type == FILE_TYPE_PIPE) {
++            stdin_watcher = std::thread([h_stdin, diagnostic, trigger_shutdown, &watcher_mutex, &watcher_cv, &watcher_stop]() {
++              std::string buffer;
++              char chunk[256];
++              for (;;) {
++                {
++                  std::unique_lock lock(watcher_mutex);
++                  if (watcher_stop) return;
++                }
++                DWORD avail = 0;
++                if (!PeekNamedPipe(h_stdin, nullptr, 0, nullptr, &avail, nullptr)) {
++                  // Broken pipe / supervisor closed stdin -> cooperative drain.
++                  trigger_shutdown();
++                  return;
++                }
++                if (avail > 0) {
++                  DWORD to_read = std::min<DWORD>(avail, static_cast<DWORD>(sizeof(chunk)));
++                  DWORD got = 0;
++                  if (!ReadFile(h_stdin, chunk, to_read, &got, nullptr) || got == 0) {
++                    trigger_shutdown();
++                    return;
++                  }
++                  buffer.append(chunk, got);
++                  size_t nl = std::string::npos;
++                  while ((nl = buffer.find('\n')) != std::string::npos) {
++                    const auto line = trim_ascii(buffer.substr(0, nl));
++                    buffer.erase(0, nl + 1);
++                    if (diagnostic || line == "stop" || line == "drain") {
++                      trigger_shutdown();
++                      return;
++                    }
++                  }
++                  if (buffer.size() > 1024) {
++                    buffer.clear();
++                  }
++                } else {
++                  std::unique_lock lock(watcher_mutex);
++                  watcher_cv.wait_for(lock, std::chrono::milliseconds(25), [&]() { return watcher_stop; });
++                }
++              }
++            });
++          } else if (diagnostic) {
++            stdin_watcher = std::thread([trigger_shutdown]() {
++              std::string line;
++              std::getline(std::cin, line);
++              trigger_shutdown();
++            });
++          }
++#else
++          if (diagnostic) {
++            stdin_watcher = std::thread([trigger_shutdown]() {
++              std::string line;
++              std::getline(std::cin, line);
++              trigger_shutdown();
++            });
++          }
+ #endif
+-    {
+-      lifetime::exit_sunshine(0, true);
+-    }
+-    // If exit fails, write a response after 5 seconds.
+-    std::thread write_resp([response]{
+-      std::this_thread::sleep_for(5s);
+-      response->write();
+-    });
+-    write_resp.detach();
+-  }
+ 
+-  /**
+-   * @brief Launch an application.
+-   * @param response The HTTP response object.
+-   * @param request The HTTP request object.
+-   */
+-  void launchApp(resp_https_t response, req_https_t request) {
+-    if (!validateContentType(response, request, "application/json") || !authenticate(response, request)) {
+-      return;
+-    }
+-
+-    print_req(request);
+-
+-    try {
+-      std::stringstream ss;
+-      ss << request->content.rdbuf();
+-      nlohmann::json input_tree = nlohmann::json::parse(ss.str());
+-
+-      // Check for required uuid field in body
+-      if (!input_tree.contains("uuid") || !input_tree["uuid"].is_string()) {
+-        bad_request(response, request, "Missing or invalid uuid in request body");
+-        return;
+-      }
+-      std::string uuid = input_tree["uuid"].get<std::string>();
++          stop->view();
++        }
+ 
+-      nlohmann::json output_tree;
+-      const auto &apps = proc::proc.get_apps();
+-      for (auto &app : apps) {
+-        if (app.uuid == uuid) {
+-          crypto::named_cert_t named_cert {
+-            .name = "",
+-            .uuid = http::unique_id,
+-            .perm = crypto::PERM::_all,
+-          };
+-          BOOST_LOG(info) << "Launching app ["sv << app.name << "] from web UI"sv;
+-          auto launch_session = nvhttp::make_launch_session(true, false, request->parse_query_string(), &named_cert);
+-          auto err = proc::proc.execute(app, launch_session);
+-          if (err) {
+-            bad_request(response, request, err == 503 ?
+-                        "Failed to initialize video capture/encoding. Is a display connected and turned on?" :
+-                        "Failed to start the specified application");
++        {
++          std::scoped_lock lock(watcher_mutex);
++          watcher_stop = true;
++        }
++        watcher_cv.notify_all();
++        server.stop();
++        worker.join();
++        if (stdin_watcher.joinable()) {
++#ifdef _WIN32
++          HANDLE h_stdin = GetStdHandle(STD_INPUT_HANDLE);
++          const DWORD stdin_type = (h_stdin && h_stdin != INVALID_HANDLE_VALUE) ? GetFileType(h_stdin) : FILE_TYPE_UNKNOWN;
++          if (stdin_type == FILE_TYPE_PIPE) {
++            stdin_watcher.join();
+           } else {
+-            output_tree["status"] = true;
+-            send_response(response, output_tree);
++            stdin_watcher.detach();
+           }
+-          return;
++#else
++          stdin_watcher.detach();
++#endif
+         }
++        return running ? 0 : 3;
++      } catch (const std::exception &) {
++        trigger_shutdown();
++        return 3;
+       }
+-      BOOST_LOG(error) << "Couldn't find app with uuid ["sv << uuid << ']';
+-      bad_request(response, request, "Cannot find requested application");
+-    }
+-    catch (std::exception &e) {
+-      BOOST_LOG(warning) << "LaunchApp: "sv << e.what();
+-      bad_request(response, request, e.what());
+     }
+   }
+ 
+-  /**
+-   * @brief Disconnect a client.
+-   * @param response The HTTP response object.
+-   * @param request The HTTP request object.
+-   */
+-  void disconnect(resp_https_t response, req_https_t request) {
+-    if (!validateContentType(response, request, "application/json") || !authenticate(response, request)) {
+-      return;
+-    }
+-
+-    print_req(request);
+-
+-    try {
+-      std::stringstream ss;
+-      ss << request->content.rdbuf();
+-      nlohmann::json output_tree;
+-      nlohmann::json input_tree = nlohmann::json::parse(ss.str());
+-      std::string uuid = input_tree.value("uuid", "");
+-      output_tree["status"] = nvhttp::find_and_stop_session(uuid, true);
+-      send_response(response, output_tree);
+-    } catch (std::exception &e) {
+-      BOOST_LOG(warning) << "Disconnect: "sv << e.what();
+-      bad_request(response, request, e.what());
+-    }
++  void start() {
++    if (serve(fs::path(config::sunshine.credentials_file).parent_path(), net::map_port(PORT_HTTPS), false))
++      BOOST_LOG(fatal) << "MoonDrop management channel unavailable";
+   }
+ 
+-  /**
+-   * @brief Login the user.
+-   * @param response The HTTP response object.
+-   * @param request The HTTP request object.
+-   *
+-   * The body for the POST request should be JSON serialized in the following format:
+-   * @code{.json}
+-   * {
+-   *   "username": "<username>",
+-   *   "password": "<password>"
+-   * }
+-   * @endcode
+-   */
+-  void login(resp_https_t response, req_https_t request) {
+-    if (!checkIPOrigin(response, request) || !validateContentType(response, request, "application/json")) {
+-      return;
++  int check() {
++    auto root = fs::temp_directory_path() / "management-probe";
++    {
++      std::ifstream file(root / "capture.conf");
++      if (file) {
++        std::string data(std::istreambuf_iterator<char>(file), {});
++        config::apply_config(config::parse_config(data));
++      }
+     }
+-
+-    auto fg = util::fail_guard([&]{
+-      response->write(SimpleWeb::StatusCode::client_error_unauthorized);
+-    });
+-
+-    try {
+-      std::stringstream ss;
+-      ss << request->content.rdbuf();
+-      nlohmann::json input_tree = nlohmann::json::parse(ss.str());
+-      std::string username = input_tree.value("username", "");
+-      std::string password = input_tree.value("password", "");
+-      std::string hash = util::hex(crypto::hash(password + config::sunshine.salt)).to_string();
+-      if (!boost::iequals(username, config::sunshine.username) || hash != config::sunshine.password)
+-        return;
+-      std::string sessionCookieRaw = crypto::rand_alphabet(64);
+-      sessionCookie = util::hex(crypto::hash(sessionCookieRaw + config::sunshine.salt)).to_string();
+-      cookie_creation_time = std::chrono::steady_clock::now();
+-      const SimpleWeb::CaseInsensitiveMultimap headers {
+-        { "Set-Cookie", "auth=" + sessionCookieRaw + "; Secure; SameSite=Strict; Max-Age=2592000; Path=/" }
+-      };
+-      response->write(headers);
+-      fg.disable();
+-    } catch (std::exception &e) {
+-      BOOST_LOG(warning) << "Web UI Login failed: ["sv << net::addr_to_normalized_string(request->remote_endpoint().address())
+-                               << "]: "sv << e.what();
+-      response->write(SimpleWeb::StatusCode::server_error_internal_server_error);
+-      fg.disable();
+-      return;
++    if (net::map_port(PORT_HTTPS) != 47990 || config::nvhttp.origin_web_ui_allowed != "pc" ||
++        config::sunshine.flags.any() || !config::nvhttp.file_state.empty() ||
++        !config::stream.file_apps.empty() || !config::nvhttp.pkey.empty() ||
++        !config::nvhttp.cert.empty() || !config::sunshine.log_file.empty()) return 4;
++    config::sunshine.config_file = (root / "capture.conf").string();
++    config::nvhttp.file_state = (root / "state.json").string();
++    config::stream.file_apps = (root / "apps.json").string();
++    if (fs::exists(config::nvhttp.file_state)) {
++      nvhttp::load_state();
+     }
++    proc::refresh_apps_only(config::stream.file_apps);
++    return serve(root, 49990, true);
+   }
+-
+-  /**
+-   * @brief Start the HTTPS server.
+-   */
+-  void start() {
+-    auto shutdown_event = mail::man->event<bool>(mail::shutdown);
+-    auto port_https = net::map_port(PORT_HTTPS);
+-    auto address_family = net::af_from_enum_string(config::sunshine.address_family);
+-    https_server_t server { config::nvhttp.cert, config::nvhttp.pkey };
+-    server.default_resource["DELETE"] = [](resp_https_t response, req_https_t request) {
+-      bad_request(response, request);
+-    };
+-    server.default_resource["PATCH"] = [](resp_https_t response, req_https_t request) {
+-      bad_request(response, request);
+-    };
+-    server.default_resource["POST"] = [](resp_https_t response, req_https_t request) {
+-      bad_request(response, request);
+-    };
+-    server.default_resource["PUT"] = [](resp_https_t response, req_https_t request) {
+-      bad_request(response, request);
+-    };
+-    server.default_resource["GET"] = not_found;
+-    server.resource["^/$"]["GET"] = getIndexPage;
+-    server.resource["^/pin/?$"]["GET"] = getPinPage;
+-    server.resource["^/apps/?$"]["GET"] = getAppsPage;
+-    server.resource["^/config/?$"]["GET"] = getConfigPage;
+-    server.resource["^/password/?$"]["GET"] = getPasswordPage;
+-    server.resource["^/welcome/?$"]["GET"] = getWelcomePage;
+-    server.resource["^/login/?$"]["GET"] = getLoginPage;
+-    server.resource["^/troubleshooting/?$"]["GET"] = getTroubleshootingPage;
+-    server.resource["^/api/login"]["POST"] = login;
+-    server.resource["^/api/pin$"]["POST"] = savePin;
+-    server.resource["^/api/otp$"]["POST"] = getOTP;
+-    server.resource["^/api/apps$"]["GET"] = getApps;
+-    server.resource["^/api/apps$"]["POST"] = saveApp;
+-    server.resource["^/api/apps/reorder$"]["POST"] = reorderApps;
+-    server.resource["^/api/apps/delete$"]["POST"] = deleteApp;
+-    server.resource["^/api/apps/launch$"]["POST"] = launchApp;
+-    server.resource["^/api/apps/close$"]["POST"] = closeApp;
+-    server.resource["^/api/logs$"]["GET"] = getLogs;
+-    server.resource["^/api/config$"]["GET"] = getConfig;
+-    server.resource["^/api/config$"]["POST"] = saveConfig;
+-    server.resource["^/api/configLocale$"]["GET"] = getLocale;
+-    server.resource["^/api/restart$"]["POST"] = restart;
+-    server.resource["^/api/quit$"]["POST"] = quit;
+-    server.resource["^/api/reset-display-device-persistence$"]["POST"] = resetDisplayDevicePersistence;
+-    server.resource["^/api/password$"]["POST"] = savePassword;
+-    server.resource["^/api/clients/unpair-all$"]["POST"] = unpairAll;
+-    server.resource["^/api/clients/list$"]["GET"] = getClients;
+-    server.resource["^/api/clients/update$"]["POST"] = updateClient;
+-    server.resource["^/api/clients/unpair$"]["POST"] = unpair;
+-    server.resource["^/api/clients/disconnect$"]["POST"] = disconnect;
+-    server.resource["^/api/covers/upload$"]["POST"] = uploadCover;
+-    server.resource["^/images/apollo.ico$"]["GET"] = getFaviconImage;
+-    server.resource["^/images/logo-apollo-45.png$"]["GET"] = getApolloLogoImage;
+-    server.resource["^/assets\\/.+$"]["GET"] = getNodeModules;
+-    server.config.reuse_address = true;
+-    server.config.address = net::af_to_any_address_string(address_family);
+-    server.config.port = port_https;
+-
+-    auto accept_and_run = [&](auto *server) {
+-      try {
+-        server->start([port_https](unsigned short port) {
+-          BOOST_LOG(info) << "Configuration UI available at [https://localhost:"sv << port << "]";
+-        });
+-      } catch (boost::system::system_error &err) {
+-        // It's possible the exception gets thrown after calling server->stop() from a different thread
+-        if (shutdown_event->peek())
+-          return;
+-        BOOST_LOG(fatal) << "Couldn't start Configuration HTTPS server on port ["sv << port_https << "]: "sv << err.what();
+-        shutdown_event->raise(true);
+-        return;
+-      }
+-    };
+-    std::thread tcp { accept_and_run, &server };
+-
+-    // Wait for any event
+-    shutdown_event->view();
+-
+-    server.stop();
+-
+-    tcp.join();
+-  }
+-}  // namespace confighttp
++}
+diff --git a/src/confighttp.h b/src/confighttp.h
+index ff026815a1664d94b22085cf5d3b9ebaf2f29f27..b6f500b8df0c8c4c07a7ab6dfc941a410f8044e0 100644
+--- a/src/confighttp.h
++++ b/src/confighttp.h
+@@ -1,42 +1,7 @@
+-/**
+- * @file src/confighttp.h
+- * @brief Declarations for the Web UI Config HTTP server.
+- */
+ #pragma once
+ 
+-// standard includes
+-#include <functional>
+-#include <chrono>
+-#include <string>
+-
+-// local includes
+-#include "thread_safe.h"
+-
+-#define WEB_DIR SUNSHINE_ASSETS_DIR "/web/"
+-
+-using namespace std::chrono_literals;
+-
+ namespace confighttp {
+   constexpr auto PORT_HTTPS = 1;
+-  constexpr auto SESSION_EXPIRE_DURATION = 24h * 15;
+   void start();
+-}  // namespace confighttp
+-
+-// mime types map
+-const std::map<std::string, std::string> mime_types = {
+-  {"css", "text/css"},
+-  {"gif", "image/gif"},
+-  {"htm", "text/html"},
+-  {"html", "text/html"},
+-  {"ico", "image/x-icon"},
+-  {"jpeg", "image/jpeg"},
+-  {"jpg", "image/jpeg"},
+-  {"js", "application/javascript"},
+-  {"json", "application/json"},
+-  {"png", "image/png"},
+-  {"svg", "image/svg+xml"},
+-  {"ttf", "font/ttf"},
+-  {"txt", "text/plain"},
+-  {"woff2", "font/woff2"},
+-  {"xml", "text/xml"},
+-};
++  int check();
++}
+diff --git a/src/crypto.h b/src/crypto.h
+index 350bb5cc800e36038710838a16ea5bedac618d7f..268b11412b72450107c7e7a83030d64989e5bb04 100644
+--- a/src/crypto.h
++++ b/src/crypto.h
+@@ -68,6 +68,7 @@ namespace crypto {
+     _allow_view      = view | launch,    // If no view permission is granted, disconnect the device upon permission update
+     _all_actions     = list | view | launch,
+ 
++    capture          = _all_inputs | _all_actions,
+     _default         = view | list,      // Default permissions for new clients
+     _no              = 0,                // No permissions are granted
+     _all             = _all_inputs | _all_opeiations | _all_actions, // All current permissions
+@@ -83,29 +84,13 @@ namespace crypto {
+     return static_cast<uint32_t>(p) == 0;
+   }
+ 
+-  struct command_entry_t {
+-    std::string cmd;
+-    bool elevated;
+-
+-    // Serialize method using nlohmann::json
+-    static inline nlohmann::json serialize(const command_entry_t& entry) {
+-      nlohmann::json node;
+-      node["cmd"] = entry.cmd;
+-      node["elevated"] = entry.elevated;
+-      return node;
+-    }
+-  };
+-
+   struct named_cert_t {
+     std::string name;
+     std::string uuid;
+     std::string cert;
+     std::string display_mode;
+-    std::list<command_entry_t> do_cmds;
+-    std::list<command_entry_t> undo_cmds;
+     PERM perm;
+     bool enable_legacy_ordering;
+-    bool allow_client_commands;
+     bool always_use_virtual_display;
+   };
+ 
+diff --git a/src/httpcommon.cpp b/src/httpcommon.cpp
+index 8fa809294b426f892e58709653e36c8f46f9a75a..598666f4cd8b8e8c763f0473fe68b47f19e5e668 100644
+--- a/src/httpcommon.cpp
++++ b/src/httpcommon.cpp
+@@ -14,7 +14,6 @@
+ #include <boost/property_tree/json_parser.hpp>
+ #include <boost/property_tree/ptree.hpp>
+ #include <boost/property_tree/xml_parser.hpp>
+-#include <curl/curl.h>
+ #include <Simple-Web-Server/server_http.hpp>
+ #include <Simple-Web-Server/server_https.hpp>
+ 
+@@ -36,93 +35,16 @@ namespace http {
+   namespace fs = std::filesystem;
+   namespace pt = boost::property_tree;
+ 
+-  int reload_user_creds(const std::string &file);
+-  bool user_creds_exist(const std::string &file);
+-
+   std::string unique_id;
+   uuid_util::uuid_t uuid;
+   net::net_e origin_web_ui_allowed;
+ 
+   int init() {
+-    bool clean_slate = config::sunshine.flags[config::flag::FRESH_STATE];
+-    origin_web_ui_allowed = net::from_enum_string(config::nvhttp.origin_web_ui_allowed);
+-
+-    if (clean_slate) {
+-      uuid = uuid_util::uuid_t::generate();
+-      unique_id = uuid.string();
+-      auto dir = std::filesystem::temp_directory_path() / "Sunshine"sv;
+-      config::nvhttp.cert = (dir / ("cert-"s + unique_id)).string();
+-      config::nvhttp.pkey = (dir / ("pkey-"s + unique_id)).string();
+-    }
+-
++    origin_web_ui_allowed = net::from_enum_string("pc");
+     if ((!fs::exists(config::nvhttp.pkey) || !fs::exists(config::nvhttp.cert)) &&
+         create_creds(config::nvhttp.pkey, config::nvhttp.cert)) {
+       return -1;
+     }
+-    if (!user_creds_exist(config::sunshine.credentials_file)) {
+-      BOOST_LOG(info) << "Open the Web UI to set your new username and password and getting started";
+-    } else if (reload_user_creds(config::sunshine.credentials_file)) {
+-      return -1;
+-    }
+-    return 0;
+-  }
+-
+-  int save_user_creds(const std::string &file, const std::string &username, const std::string &password, bool run_our_mouth) {
+-    pt::ptree outputTree;
+-
+-    if (fs::exists(file)) {
+-      try {
+-        pt::read_json(file, outputTree);
+-      } catch (std::exception &e) {
+-        BOOST_LOG(error) << "Couldn't read user credentials: "sv << e.what();
+-        return -1;
+-      }
+-    }
+-
+-    auto salt = crypto::rand_alphabet(16);
+-    outputTree.put("username", username);
+-    outputTree.put("salt", salt);
+-    outputTree.put("password", util::hex(crypto::hash(password + salt)).to_string());
+-    try {
+-      pt::write_json(file, outputTree);
+-    } catch (std::exception &e) {
+-      BOOST_LOG(error) << "error writing to the credentials file, perhaps try this again as an administrator? Details: "sv << e.what();
+-      return -1;
+-    }
+-
+-    BOOST_LOG(info) << "New credentials have been created"sv;
+-    return 0;
+-  }
+-
+-  bool user_creds_exist(const std::string &file) {
+-    if (!fs::exists(file)) {
+-      return false;
+-    }
+-
+-    pt::ptree inputTree;
+-    try {
+-      pt::read_json(file, inputTree);
+-      return inputTree.find("username") != inputTree.not_found() &&
+-             inputTree.find("password") != inputTree.not_found() &&
+-             inputTree.find("salt") != inputTree.not_found();
+-    } catch (std::exception &e) {
+-      BOOST_LOG(error) << "validating user credentials: "sv << e.what();
+-    }
+-
+-    return false;
+-  }
+-
+-  int reload_user_creds(const std::string &file) {
+-    pt::ptree inputTree;
+-    try {
+-      pt::read_json(file, inputTree);
+-      config::sunshine.username = inputTree.get<std::string>("username");
+-      config::sunshine.password = inputTree.get<std::string>("password");
+-      config::sunshine.salt = inputTree.get<std::string>("salt");
+-    } catch (std::exception &e) {
+-      BOOST_LOG(error) << "loading user credentials: "sv << e.what();
+-      return -1;
+-    }
+     return 0;
+   }
+ 
+@@ -130,7 +52,7 @@ namespace http {
+     fs::path pkey_path = pkey;
+     fs::path cert_path = cert;
+ 
+-    auto creds = crypto::gen_creds("Sunshine Gamestream Host"sv, 2048);
++    auto creds = crypto::gen_creds("MoonDrop"sv, 2048);
+ 
+     auto pkey_dir = pkey_path;
+     auto cert_dir = cert_path;
+@@ -177,62 +99,4 @@ namespace http {
+     return 0;
+   }
+ 
+-  bool download_file(const std::string &url, const std::string &file, long ssl_version) {
+-    // sonar complains about weak ssl and tls versions; however sonar cannot detect the fix
+-    CURL *curl = curl_easy_init();  // NOSONAR
+-    if (!curl) {
+-      BOOST_LOG(error) << "Couldn't create CURL instance";
+-      return false;
+-    }
+-
+-    if (std::string file_dir = file_handler::get_parent_directory(file); !file_handler::make_directory(file_dir)) {
+-      BOOST_LOG(error) << "Couldn't create directory ["sv << file_dir << ']';
+-      curl_easy_cleanup(curl);
+-      return false;
+-    }
+-
+-    FILE *fp = fopen(file.c_str(), "wb");
+-    if (!fp) {
+-      BOOST_LOG(error) << "Couldn't open ["sv << file << ']';
+-      curl_easy_cleanup(curl);
+-      return false;
+-    }
+-
+-    curl_easy_setopt(curl, CURLOPT_SSLVERSION, ssl_version);  // NOSONAR
+-    curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
+-    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, fwrite);
+-    curl_easy_setopt(curl, CURLOPT_WRITEDATA, fp);
+-    curl_easy_setopt(curl, CURLOPT_SSLVERSION, CURL_SSLVERSION_TLSv1_2);
+-#ifdef _WIN32
+-    curl_easy_setopt(curl, CURLOPT_SSL_OPTIONS, CURLSSLOPT_NATIVE_CA);
+-#endif
+-    CURLcode result = curl_easy_perform(curl);
+-    if (result != CURLE_OK) {
+-      BOOST_LOG(error) << "Couldn't download ["sv << url << ", code:" << result << ']';
+-    }
+-    curl_easy_cleanup(curl);
+-    fclose(fp);
+-    return result == CURLE_OK;
+-  }
+-
+-  std::string url_escape(const std::string &url) {
+-    char *string = curl_easy_escape(nullptr, url.c_str(), static_cast<int>(url.length()));
+-    std::string result(string);
+-    curl_free(string);
+-    return result;
+-  }
+-
+-  std::string url_get_host(const std::string &url) {
+-    CURLU *curlu = curl_url();
+-    curl_url_set(curlu, CURLUPART_URL, url.c_str(), static_cast<unsigned int>(url.length()));
+-    char *host;
+-    if (curl_url_get(curlu, CURLUPART_HOST, &host, 0) != CURLUE_OK) {
+-      curl_url_cleanup(curlu);
+-      return "";
+-    }
+-    std::string result(host);
+-    curl_free(host);
+-    curl_url_cleanup(curlu);
+-    return result;
+-  }
+ }  // namespace http
+diff --git a/src/httpcommon.h b/src/httpcommon.h
+index e047e00c1fb524766e861e254a916df69f3a750f..efe531300cf38231e5fabf505c62eda51a03d29d 100644
+--- a/src/httpcommon.h
++++ b/src/httpcommon.h
+@@ -1,35 +1,11 @@
+-/**
+- * @file src/httpcommon.h
+- * @brief Declarations for common HTTP.
+- */
+ #pragma once
+-
+-// lib includes
+-#include <curl/curl.h>
+-
+-// local includes
+ #include "network.h"
+-#include "thread_safe.h"
+ #include "uuid.h"
+ 
+ namespace http {
+-
+   int init();
+   int create_creds(const std::string &pkey, const std::string &cert);
+-  int save_user_creds(
+-    const std::string &file,
+-    const std::string &username,
+-    const std::string &password,
+-    bool run_our_mouth = false
+-  );
+-
+-  int reload_user_creds(const std::string &file);
+-  bool download_file(const std::string &url, const std::string &file, long ssl_version = CURL_SSLVERSION_TLSv1_2);
+-  std::string url_escape(const std::string &url);
+-  std::string url_get_host(const std::string &url);
+-
+   extern std::string unique_id;
+   extern uuid_util::uuid_t uuid;
+   extern net::net_e origin_web_ui_allowed;
+-
+-}  // namespace http
++}
+diff --git a/src/main.cpp b/src/main.cpp
+index 51a59989a04ddf5a8146b3a64886766ccf395b0d..ec2b01634c1fc13ba9f5018f58d937f65ce48e2d 100644
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -18,8 +18,6 @@
+ #include "main.h"
+ #include "nvhttp.h"
+ #include "process.h"
+-#include "system_tray.h"
+-#include "upnp.h"
+ #include "uuid.h"
+ #include "video.h"
+ 
+@@ -49,23 +47,6 @@ void on_signal(int sig, FN &&fn) {
+   std::signal(sig, on_signal_forwarder);
+ }
+ 
+-std::map<std::string_view, std::function<int(const char *name, int argc, char **argv)>> cmd_to_func {
+-  {"creds"sv, [](const char *name, int argc, char **argv) {
+-     return args::creds(name, argc, argv);
+-   }},
+-  {"help"sv, [](const char *name, int argc, char **argv) {
+-     return args::help(name);
+-   }},
+-  {"version"sv, [](const char *name, int argc, char **argv) {
+-     return args::version();
+-   }},
+-#ifdef _WIN32
+-  {"restore-nvprefs-undo"sv, [](const char *name, int argc, char **argv) {
+-     return args::restore_nvprefs_undo();
+-   }},
+-#endif
+-};
+-
+ #ifdef _WIN32
+ LRESULT CALLBACK SessionMonitorWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
+   switch (uMsg) {
+@@ -88,9 +69,10 @@ LRESULT CALLBACK SessionMonitorWindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, L
+ }
+ 
+ WINAPI BOOL ConsoleCtrlHandler(DWORD type) {
+-  if (type == CTRL_CLOSE_EVENT) {
+-    BOOST_LOG(info) << "Console closed handler called";
+-    lifetime::exit_sunshine(0, false);
++  if (type == CTRL_CLOSE_EVENT || type == CTRL_C_EVENT || type == CTRL_BREAK_EVENT || type == CTRL_SHUTDOWN_EVENT) {
++    BOOST_LOG(info) << "Console control handler called (" << type << ")";
++    lifetime::request_graceful_shutdown(0);
++    return TRUE;
+   }
+   return FALSE;
+ }
+@@ -104,7 +86,12 @@ int main(int argc, char *argv[]) {
+ #ifdef _WIN32
+   // Avoid searching the PATH in case a user has configured their system insecurely
+   // by placing a user-writable directory in the system-wide PATH variable.
+-  SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_APPLICATION_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
++  if (!SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_APPLICATION_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32)) return 1;
++  SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
++  if (argc == 2 && std::string_view(argv[1]) == "--version") {
++    std::cout << PROJECT_NAME << " " << PROJECT_VERSION << std::endl;
++    return 0;
++  }
+ 
+   setlocale(LC_ALL, "C");
+ #endif
+@@ -119,46 +106,19 @@ int main(int argc, char *argv[]) {
+ 
+   mail::man = std::make_shared<safe::mail_raw_t>();
+ 
+-  // parse config file
+-  if (config::parse(argc, argv)) {
+-    return 0;
++  if (argc == 2 && std::string_view(argv[1]) == "--check-management") {
++    // Fixed, isolated credentials. Never enter the capture or media paths in this mode.
++    return confighttp::check();
+   }
++  if (config::parse(argc, argv)) return 2;
+ 
+   auto log_deinit_guard = logging::init(config::sunshine.min_log_level, config::sunshine.log_file);
+   if (!log_deinit_guard) {
+     BOOST_LOG(error) << "Logging failed to initialize"sv;
+   }
+ 
+-  // logging can begin at this point
+-  // if anything is logged prior to this point, it will appear in stdout, but not in the log viewer in the UI
+-  // the version should be printed to the log before anything else
+   BOOST_LOG(info) << PROJECT_NAME << " version: " << PROJECT_VERSION << " commit: " << PROJECT_VERSION_COMMIT;
+ 
+-  // Log publisher metadata
+-  log_publisher_data();
+-
+-  // Log modified_config_settings
+-  for (auto &[name, val] : config::modified_config_settings) {
+-    BOOST_LOG(info) << "config: '"sv << name << "' = "sv << val;
+-  }
+-  config::modified_config_settings.clear();
+-
+-  if (!config::sunshine.cmd.name.empty()) {
+-    auto fn = cmd_to_func.find(config::sunshine.cmd.name);
+-    if (fn == std::end(cmd_to_func)) {
+-      BOOST_LOG(fatal) << "Unknown command: "sv << config::sunshine.cmd.name;
+-
+-      BOOST_LOG(info) << "Possible commands:"sv;
+-      for (auto &[key, _] : cmd_to_func) {
+-        BOOST_LOG(info) << '\t' << key;
+-      }
+-
+-      return 7;
+-    }
+-
+-    return fn->second(argv[0], config::sunshine.cmd.argc, config::sunshine.cmd.argv);
+-  }
+-
+   // Adding guard here first as it also performs recovery after crash,
+   // otherwise people could theoretically end up without display output.
+   // It also should be destroyed before forced shutdown to expedite the cleanup.
+@@ -193,7 +153,7 @@ int main(int argc, char *argv[]) {
+     session_monitor_join_thread_promise.set_value_at_thread_exit();
+ 
+     WNDCLASSA wnd_class {};
+-    wnd_class.lpszClassName = "SunshineSessionMonitorClass";
++    wnd_class.lpszClassName = "MoonDropSessionMonitorClass";
+     wnd_class.lpfnWndProc = SessionMonitorWindowProc;
+     if (!RegisterClassA(&wnd_class)) {
+       session_monitor_hwnd_promise.set_value(NULL);
+@@ -204,7 +164,7 @@ int main(int argc, char *argv[]) {
+     auto wnd = CreateWindowExA(
+       0,
+       wnd_class.lpszClassName,
+-      "Sunshine Session Monitor Window",
++      "MoonDrop Session Monitor",
+       0,
+       CW_USEDEFAULT,
+       CW_USEDEFAULT,
+@@ -256,42 +216,31 @@ int main(int argc, char *argv[]) {
+ 
+   task_pool.start(1);
+ 
+-#if defined SUNSHINE_TRAY && SUNSHINE_TRAY >= 1
+-  // create tray thread and detach it
+-  system_tray::run_tray();
+-#endif
+-
+-  // Create signal handler after logging has been initialized
++  // Create cooperative graceful drain handler with 5-second hard deadline
+   auto shutdown_event = mail::man->event<bool>(mail::shutdown);
+-  on_signal(SIGINT, [&force_shutdown, &display_device_deinit_guard, shutdown_event]() {
+-    BOOST_LOG(info) << "Interrupt handler called"sv;
++  lifetime::set_graceful_shutdown_handler([&force_shutdown, shutdown_event](int exit_code) {
++    int zero = 0;
++    lifetime::desired_exit_code.compare_exchange_strong(zero, exit_code);
++    BOOST_LOG(info) << "Cooperative graceful drain requested (5s deadline)"sv;
+ 
+     auto task = []() {
+-      BOOST_LOG(fatal) << "10 seconds passed, yet Sunshine's still running: Forcing shutdown"sv;
++      BOOST_LOG(fatal) << "5 seconds passed, yet MoonDrop still running: Forcing shutdown"sv;
+       logging::log_flush();
+       lifetime::debug_trap();
+     };
+-
+-    proc::proc.terminate();
+-
+-    force_shutdown = task_pool.pushDelayed(task, 10s).task_id;
+-
++    force_shutdown = task_pool.pushDelayed(task, 5s).task_id;
+     shutdown_event->raise(true);
+-    display_device_deinit_guard = nullptr;
++    logging::log_flush();
+   });
+ 
+-  on_signal(SIGTERM, [&force_shutdown, &display_device_deinit_guard, shutdown_event]() {
+-    BOOST_LOG(info) << "Terminate handler called"sv;
+-
+-    auto task = []() {
+-      BOOST_LOG(fatal) << "10 seconds passed, yet Sunshine's still running: Forcing shutdown"sv;
+-      logging::log_flush();
+-      lifetime::debug_trap();
+-    };
+-    force_shutdown = task_pool.pushDelayed(task, 10s).task_id;
++  on_signal(SIGINT, []() {
++    BOOST_LOG(info) << "Interrupt handler called"sv;
++    lifetime::request_graceful_shutdown(0);
++  });
+ 
+-    shutdown_event->raise(true);
+-    display_device_deinit_guard = nullptr;
++  on_signal(SIGTERM, []() {
++    BOOST_LOG(info) << "Terminate handler called"sv;
++    lifetime::request_graceful_shutdown(0);
+   });
+ 
+ #ifdef _WIN32
+@@ -301,9 +250,6 @@ int main(int argc, char *argv[]) {
+ 
+   proc::refresh(config::stream.file_apps);
+ 
+-  // If any of the following fail, we log an error and continue event though sunshine will not function correctly.
+-  // This allows access to the UI to fix configuration problems or view the logs.
+-
+   auto platf_deinit_guard = platf::init();
+   if (!platf_deinit_guard) {
+     BOOST_LOG(error) << "Platform failed to initialize"sv;
+@@ -324,7 +270,6 @@ int main(int argc, char *argv[]) {
+   if (video::probe_encoders()) {
+ #ifdef _WIN32
+     bool allow_probing = video::allow_encoder_probing();
+-    bool probe_result = false;
+     // Create a temporary virtual display for encoder capability probing
+     if (proc::vDisplayDriverStatus == VDISPLAY::DRIVER_STATUS::OK) {
+       std::string probe_uuid_str = PROBE_DISPLAY_UUID;
+@@ -339,7 +284,7 @@ int main(int argc, char *argv[]) {
+ 
+       VDISPLAY::createVirtualDisplay(
+         probe_uuid_str.c_str(),
+-        "Probe",
++        "MoonDrop",
+         800,
+         600,
+         60,
+@@ -369,11 +314,6 @@ int main(int argc, char *argv[]) {
+   if (http::init()) {
+     BOOST_LOG(fatal) << "HTTP interface failed to initialize"sv;
+ 
+-#ifdef _WIN32
+-    BOOST_LOG(fatal) << "To relaunch Apollo successfully, use the shortcut in the Start Menu. Do not run sunshine.exe manually."sv;
+-    std::this_thread::sleep_for(10s);
+-#endif
+-
+     return -1;
+   }
+ 
+@@ -384,11 +324,6 @@ int main(int argc, char *argv[]) {
+     }
+   });
+ 
+-  std::unique_ptr<platf::deinit_t> upnp_unmap;
+-  auto sync_upnp = std::async(std::launch::async, [&upnp_unmap]() {
+-    upnp_unmap = upnp::start();
+-  });
+-
+   // FIXME: Temporary workaround: Simple-Web_server needs to be updated or replaced
+   if (shutdown_event->peek()) {
+     return lifetime::desired_exit_code;
+@@ -398,29 +333,19 @@ int main(int argc, char *argv[]) {
+   std::thread configThread {confighttp::start};
+   std::thread rtspThread {rtsp_stream::start};
+ 
+-#ifdef _WIN32
+-  // If we're using the default port and GameStream is enabled, warn the user
+-  if (config::sunshine.port == 47989 && is_gamestream_enabled()) {
+-    BOOST_LOG(fatal) << "GameStream is still enabled in GeForce Experience! This *will* cause streaming problems with Apollo!"sv;
+-    BOOST_LOG(fatal) << "Disable GameStream on the SHIELD tab in GeForce Experience or change the Port setting on the Advanced tab in the Apollo Web UI."sv;
+-  }
+-#endif
+-
+   // Wait for shutdown
+   shutdown_event->view();
+ 
+-  httpThread.join();
+   configThread.join();
++  httpThread.join();
+   rtspThread.join();
+ 
++  proc::proc.terminate(false, false);
++  display_device_deinit_guard.reset();
++
+   task_pool.stop();
+   task_pool.join();
+ 
+-  // stop system tray
+-#if defined SUNSHINE_TRAY && SUNSHINE_TRAY >= 1
+-  system_tray::end_tray();
+-#endif
+-
+ #ifdef WIN32
+   // Restore global NVIDIA control panel settings
+   if (nvprefs_instance.owning_undo_file() && nvprefs_instance.load()) {
+@@ -429,5 +354,6 @@ int main(int argc, char *argv[]) {
+   }
+ #endif
+ 
++  logging::log_flush();
+   return lifetime::desired_exit_code;
+ }
+diff --git a/src/network.cpp b/src/network.cpp
+index d388afd68a068677b24e5df8fb51341b30f8624e..ab501d3dd2d161b666b79c60829296ba2bf86b29 100644
+--- a/src/network.cpp
++++ b/src/network.cpp
+@@ -199,7 +199,7 @@ namespace net {
+   /**
+    * @brief Returns a string for use as the instance name for mDNS.
+    * @param hostname The hostname to use for instance name generation.
+-   * @return Hostname-based instance name or "Sunshine" if hostname is invalid.
++   * @return Hostname-based instance name or "MoonDrop" if hostname is invalid.
+    */
+   std::string mdns_instance_name(const std::string_view &hostname) {
+     // Start with the unmodified hostname
+@@ -214,13 +214,13 @@ namespace net {
+       // Replace any spaces with dashes
+       if (instancename[i] == ' ') {
+         instancename[i] = '-';
+-      } else if (!std::isalnum(instancename[i]) && instancename[i] != '-') {
++      } else if (!std::isalnum(static_cast<unsigned char>(instancename[i])) && instancename[i] != '-') {
+         // Stop at the first invalid character
+         instancename.resize(i);
+         break;
+       }
+     }
+ 
+-    return !instancename.empty() ? instancename : "Apollo";
++    return !instancename.empty() ? instancename : "MoonDrop";
+   }
+ }  // namespace net
+diff --git a/src/nvhttp.cpp b/src/nvhttp.cpp
+index e6df1c0bbce21a4713cf741207d9f496118115a5..1af10f4e5b412c73c863fe11d8c145cfff6d38c3 100644
+--- a/src/nvhttp.cpp
++++ b/src/nvhttp.cpp
+@@ -32,7 +32,7 @@
+ #include "process.h"
+ #include "rtsp.h"
+ #include "stream.h"
+-#include "system_tray.h"
++#include <mutex>
+ #include "utility.h"
+ #include "uuid.h"
+ #include "video.h"
+@@ -59,15 +59,13 @@ namespace nvhttp {
+   struct pair_session_t;
+ 
+   crypto::cert_chain_t cert_chain;
+-  static std::string one_time_pin;
+-  static std::string otp_passphrase;
+-  static std::string otp_device_name;
+-  static std::chrono::time_point<std::chrono::steady_clock> otp_creation_time;
++  // The two media listeners and the supervisor operate on the same pairing state.
++  static std::recursive_mutex pairing_lock;
+ 
+-  class SunshineHTTPSServer: public SimpleWeb::ServerBase<SunshineHTTPS> {
++  class CaptureHTTPSServer: public SimpleWeb::ServerBase<CaptureHTTPS> {
+   public:
+-    SunshineHTTPSServer(const std::string &certification_file, const std::string &private_key_file):
+-        ServerBase<SunshineHTTPS>::ServerBase(443),
++    CaptureHTTPSServer(const std::string &certification_file, const std::string &private_key_file):
++        ServerBase<CaptureHTTPS>::ServerBase(443),
+         context(boost::asio::ssl::context::tls_server) {
+       // Disabling TLS 1.0 and 1.1 (see RFC 8996)
+       context.set_options(boost::asio::ssl::context::no_tlsv1);
+@@ -137,7 +135,7 @@ namespace nvhttp {
+     }
+   };
+ 
+-  using https_server_t = SunshineHTTPSServer;
++  using https_server_t = CaptureHTTPSServer;
+   using http_server_t = SimpleWeb::Server<SimpleWeb::HTTP>;
+ 
+   struct conf_intern_t {
+@@ -150,8 +148,8 @@ namespace nvhttp {
+   client_t client_root;
+   std::atomic<uint32_t> session_id_counter;
+ 
+-  using resp_https_t = std::shared_ptr<typename SimpleWeb::ServerBase<SunshineHTTPS>::Response>;
+-  using req_https_t = std::shared_ptr<typename SimpleWeb::ServerBase<SunshineHTTPS>::Request>;
++  using resp_https_t = std::shared_ptr<typename SimpleWeb::ServerBase<CaptureHTTPS>::Response>;
++  using req_https_t = std::shared_ptr<typename SimpleWeb::ServerBase<CaptureHTTPS>::Request>;
+   using resp_http_t = std::shared_ptr<typename SimpleWeb::ServerBase<SimpleWeb::HTTP>::Response>;
+   using req_http_t = std::shared_ptr<typename SimpleWeb::ServerBase<SimpleWeb::HTTP>::Request>;
+ 
+@@ -172,46 +170,31 @@ namespace nvhttp {
+     return it->second;
+   }
+ 
+-  // Helper function to extract command entries from a JSON object.
+-  cmd_list_t extract_command_entries(const nlohmann::json& j, const std::string& key) {
+-    cmd_list_t commands;
+-
+-    // Check if the key exists in the JSON.
+-    if (j.contains(key)) {
+-      // Ensure that the value for the key is an array.
+-      try {
+-        for (const auto& item : j.at(key)) {
+-          try {
+-            // Extract "cmd" and "elevated" fields from the JSON object.
+-            std::string cmd = item.at("cmd").get<std::string>();
+-            bool elevated = util::get_non_string_json_value<bool>(item, "elevated", false);
+-
+-            // Add the command entry to the list.
+-            commands.push_back({cmd, elevated});
+-          } catch (const std::exception& e) {
+-            BOOST_LOG(warning) << "Error parsing command entry: " << e.what();
+-          }
+-        }
+-      } catch (const std::exception &e) {
+-        BOOST_LOG(warning) << "Error retrieving key \"" << key << "\": " << e.what();
+-      }
+-    } else {
+-      BOOST_LOG(debug) << "Key \"" << key << "\" not found in the JSON.";
++  bool save_state() {
++    std::scoped_lock lock(pairing_lock);
++    if (config::nvhttp.file_state.empty()) {
++      BOOST_LOG(error) << "State file path is empty"sv;
++      return false;
+     }
+ 
+-    return commands;
+-  }
+-
+-  void save_state() {
+     nlohmann::json root = nlohmann::json::object();
+-    // If the state file exists, try to read it.
+-    if (fs::exists(config::nvhttp.file_state)) {
++    // If the state file exists, try to read it to preserve unrelated top-level keys.
++    std::error_code ec;
++    if (fs::exists(config::nvhttp.file_state, ec)) {
+       try {
+         std::ifstream in(config::nvhttp.file_state);
++        if (!in.is_open()) {
++          BOOST_LOG(error) << "Couldn't open "sv << config::nvhttp.file_state;
++          return false;
++        }
+         in >> root;
++        if (!root.is_object()) {
++          BOOST_LOG(error) << "State file root is not a JSON object: "sv << config::nvhttp.file_state;
++          return false;
++        }
+       } catch (std::exception &e) {
+         BOOST_LOG(error) << "Couldn't read "sv << config::nvhttp.file_state << ": "sv << e.what();
+-        return;
++        return false;
+       }
+     }
+ 
+@@ -249,27 +232,8 @@ namespace nvhttp {
+         named_cert_node["display_mode"] = named_cert_p->display_mode;
+         named_cert_node["perm"] = static_cast<uint32_t>(named_cert_p->perm);
+         named_cert_node["enable_legacy_ordering"] = named_cert_p->enable_legacy_ordering;
+-        named_cert_node["allow_client_commands"] = named_cert_p->allow_client_commands;
+         named_cert_node["always_use_virtual_display"] = named_cert_p->always_use_virtual_display;
+ 
+-        // Add "do" commands if available.
+-        if (!named_cert_p->do_cmds.empty()) {
+-          nlohmann::json do_cmds_node = nlohmann::json::array();
+-          for (const auto &cmd : named_cert_p->do_cmds) {
+-            do_cmds_node.push_back(crypto::command_entry_t::serialize(cmd));
+-          }
+-          named_cert_node["do"] = do_cmds_node;
+-        }
+-
+-        // Add "undo" commands if available.
+-        if (!named_cert_p->undo_cmds.empty()) {
+-          nlohmann::json undo_cmds_node = nlohmann::json::array();
+-          for (const auto &cmd : named_cert_p->undo_cmds) {
+-            undo_cmds_node.push_back(crypto::command_entry_t::serialize(cmd));
+-          }
+-          named_cert_node["undo"] = undo_cmds_node;
+-        }
+-
+         named_cert_nodes.push_back(named_cert_node);
+       }
+     }
+@@ -277,18 +241,27 @@ namespace nvhttp {
+     root["root"]["named_devices"] = named_cert_nodes;
+ 
+     try {
+-      std::ofstream out(config::nvhttp.file_state);
+-      out << root.dump(4);  // Pretty-print with an indent of 4 spaces.
++      const std::string payload = root.dump(4);
++      if (!file_handler::write_file_atomic(config::nvhttp.file_state, payload)) {
++        BOOST_LOG(error) << "Couldn't atomically write "sv << config::nvhttp.file_state;
++        return false;
++      }
++      return true;
+     } catch (std::exception &e) {
+       BOOST_LOG(error) << "Couldn't write "sv << config::nvhttp.file_state << ": "sv << e.what();
+-      return;
++      return false;
+     }
+   }
+ 
+   void load_state() {
++    std::scoped_lock lock(pairing_lock);
+     if (!fs::exists(config::nvhttp.file_state)) {
+       BOOST_LOG(info) << "File "sv << config::nvhttp.file_state << " doesn't exist"sv;
+-      http::unique_id = uuid_util::uuid_t::generate().string();
++      http::uuid = uuid_util::uuid_t::generate();
++      http::unique_id = http::uuid.string();
++      if (!save_state()) {
++        BOOST_LOG(error) << "Couldn't persist initial state file "sv << config::nvhttp.file_state;
++      }
+       return;
+     }
+ 
+@@ -322,13 +295,12 @@ namespace nvhttp {
+         if (device_node.contains("certs")) {
+           for (auto &el : device_node["certs"]) {
+             auto named_cert_p = std::make_shared<crypto::named_cert_t>();
+-            named_cert_p->name = "";
++            named_cert_p->name = "MoonDrop";
+             named_cert_p->cert = el.get<std::string>();
+             named_cert_p->uuid = uuid_util::uuid_t::generate().string();
+             named_cert_p->display_mode = "";
+-            named_cert_p->perm = PERM::_all;
++            named_cert_p->perm = PERM::_default;
+             named_cert_p->enable_legacy_ordering = true;
+-            named_cert_p->allow_client_commands = true;
+             named_cert_p->always_use_virtual_display = false;
+             client.named_devices.emplace_back(named_cert_p);
+           }
+@@ -341,16 +313,14 @@ namespace nvhttp {
+       for (auto &el : root["named_devices"]) {
+         auto named_cert_p = std::make_shared<crypto::named_cert_t>();
+         named_cert_p->name = el.value("name", "");
++        if (named_cert_p->name.empty()) named_cert_p->name = "MoonDrop";
+         named_cert_p->cert = el.value("cert", "");
+         named_cert_p->uuid = el.value("uuid", "");
+         named_cert_p->display_mode = el.value("display_mode", "");
+-        named_cert_p->perm = (PERM)(util::get_non_string_json_value<uint32_t>(el, "perm", (uint32_t)PERM::_all)) & PERM::_all;
++        named_cert_p->perm = static_cast<PERM>(util::get_non_string_json_value<uint32_t>(
++          el, "perm", static_cast<uint32_t>(PERM::_default))) & PERM::capture;
+         named_cert_p->enable_legacy_ordering = el.value("enable_legacy_ordering", true);
+-        named_cert_p->allow_client_commands = el.value("allow_client_commands", true);
+         named_cert_p->always_use_virtual_display = el.value("always_use_virtual_display", false);
+-        // Load command entries for "do" and "undo" keys.
+-        named_cert_p->do_cmds = extract_command_entries(el, "do");
+-        named_cert_p->undo_cmds = extract_command_entries(el, "undo");
+         client.named_devices.emplace_back(named_cert_p);
+       }
+     }
+@@ -364,18 +334,21 @@ namespace nvhttp {
+     client_root = client;
+   }
+ 
+-  void add_authorized_client(const p_named_cert_t& named_cert_p) {
++  bool add_authorized_client(const p_named_cert_t& named_cert_p) {
++    std::scoped_lock lock(pairing_lock);
+     client_t &client = client_root;
+     client.named_devices.push_back(named_cert_p);
+ 
+-#if defined SUNSHINE_TRAY && SUNSHINE_TRAY >= 1
+-    system_tray::update_tray_paired(named_cert_p->name);
+-#endif
+-
+     if (!config::sunshine.flags[config::flag::FRESH_STATE]) {
+-      save_state();
++      if (!save_state()) {
++        client.named_devices.pop_back();
++        return false;
++      }
+       load_state();
++    } else {
++      cert_chain.add(client.named_devices.back());
+     }
++    return true;
+   }
+ 
+   std::shared_ptr<rtsp_stream::launch_session_t> make_launch_session(bool host_audio, bool input_only, const args_t &args, const crypto::named_cert_t* named_cert_p) {
+@@ -450,7 +423,7 @@ namespace nvhttp {
+       launch_session->fps = 60000; // 60fps * 1000 denominator
+     }
+ 
+-    launch_session->device_name = named_cert_p->name.empty() ? "ApolloDisplay"s : named_cert_p->name;
++    launch_session->device_name = named_cert_p->name.empty() ? "MoonDrop"s : named_cert_p->name;
+     launch_session->unique_id = named_cert_p->uuid;
+     launch_session->perm = named_cert_p->perm;
+     launch_session->enable_sops = util::from_view(get_arg(args, "sops", "0"));
+@@ -461,8 +434,6 @@ namespace nvhttp {
+     launch_session->virtual_display = util::from_view(get_arg(args, "virtualDisplay", "0")) || named_cert_p->always_use_virtual_display;
+     launch_session->scale_factor = util::from_view(get_arg(args, "scaleFactor", "100"));
+ 
+-    launch_session->client_do_cmds = named_cert_p->do_cmds;
+-    launch_session->client_undo_cmds = named_cert_p->undo_cmds;
+ 
+     launch_session->input_only = input_only;
+ 
+@@ -614,31 +585,24 @@ namespace nvhttp {
+     bool same_hash = hash.size() == sess.clienthash.size() && std::equal(hash.begin(), hash.end(), sess.clienthash.begin());
+     auto verify = crypto::verify256(crypto::x509(client.cert), secret, sign);
+     if (same_hash && verify) {
+-      tree.put("root.paired", 1);
+-
+       auto named_cert_p = std::make_shared<crypto::named_cert_t>();
+-      named_cert_p->name = client.name;
++      named_cert_p->name = client.name.empty() ? "MoonDrop" : client.name;
+       for (char& c : named_cert_p->name) {
+         if (c == '(') c = '[';
+         else if (c == ')') c = ']';
+       }
+       named_cert_p->cert = std::move(client.cert);
+       named_cert_p->uuid = uuid_util::uuid_t::generate().string();
+-      // If the device is the first one paired with the server, assign full permission.
+-      if (client_root.named_devices.empty()) {
+-        named_cert_p->perm = PERM::_all;
+-      } else {
+-        named_cert_p->perm = PERM::_default;
+-      }
+-
++      named_cert_p->perm = PERM::_default;
+       named_cert_p->enable_legacy_ordering = true;
+-      named_cert_p->allow_client_commands = true;
+       named_cert_p->always_use_virtual_display = false;
+ 
+-      auto it = map_id_sess.find(client.uniqueID);
+-      map_id_sess.erase(it);
+-
+-      add_authorized_client(named_cert_p);
++      if (add_authorized_client(named_cert_p)) {
++        tree.put("root.paired", 1);
++      } else {
++        tree.put("root.paired", 0);
++        BOOST_LOG(error) << "Pair attempt failed because state persistence failed"sv;
++      }
+     } else {
+       tree.put("root.paired", 0);
+       BOOST_LOG(warning) << "Pair attempt failed due to same_hash: " << same_hash << ", verify: " << verify;
+@@ -652,7 +616,7 @@ namespace nvhttp {
+   struct tunnel;
+ 
+   template<>
+-  struct tunnel<SunshineHTTPS> {
++  struct tunnel<CaptureHTTPS> {
+     static auto constexpr to_string = "HTTPS"sv;
+   };
+ 
+@@ -671,18 +635,6 @@ namespace nvhttp {
+ 
+     BOOST_LOG(debug) << "METHOD :: "sv << request->method;
+     BOOST_LOG(debug) << "DESTINATION :: "sv << request->path;
+-
+-    for (auto &[name, val] : request->header) {
+-      BOOST_LOG(debug) << name << " -- " << val;
+-    }
+-
+-    BOOST_LOG(debug) << " [--] "sv;
+-
+-    for (auto &[name, val] : request->parse_query_string()) {
+-      BOOST_LOG(debug) << name << " -- " << val;
+-    }
+-
+-    BOOST_LOG(debug) << " [--] "sv;
+   }
+ 
+   template<class T>
+@@ -701,6 +653,7 @@ namespace nvhttp {
+ 
+   template <class T>
+   void pair(std::shared_ptr<typename SimpleWeb::ServerBase<T>::Response> response, std::shared_ptr<typename SimpleWeb::ServerBase<T>::Request> request) {
++    std::scoped_lock lock(pairing_lock);
+     print_req<T>(request);
+ 
+     pt::ptree tree;
+@@ -735,68 +688,33 @@ namespace nvhttp {
+       if (it->second == "getservercert"sv) {
+         pair_session_t sess;
+ 
+-        auto deviceName { get_arg(args, "devicename") };
+-
+-        if (deviceName == "roth"sv) {
+-          deviceName = "Legacy Moonlight Client";
+-        }
++        auto deviceName = get_arg(args, "devicename", "MoonDrop");
++        if (deviceName.empty() || deviceName == "roth") deviceName = "MoonDrop";
+ 
+         sess.client.uniqueID = std::move(uniqID);
+         sess.client.name = std::move(deviceName);
+         sess.client.cert = util::from_hex_vec(get_arg(args, "clientcert"), true);
+ 
+-        BOOST_LOG(debug) << sess.client.cert;
+-        auto ptr = map_id_sess.emplace(sess.client.uniqueID, std::move(sess)).first;
+-
+-        ptr->second.async_insert_pin.salt = std::move(get_arg(args, "salt"));
+-
+-        auto it = args.find("otpauth");
+-        if (it != std::end(args)) {
+-          if (one_time_pin.empty() || (std::chrono::steady_clock::now() - otp_creation_time > OTP_EXPIRE_DURATION)) {
+-            one_time_pin.clear();
+-            otp_passphrase.clear();
+-            otp_device_name.clear();
+-            tree.put("root.<xmlattr>.status_code", 503);
+-            tree.put("root.<xmlattr>.status_message", "OTP auth not available.");
+-          } else {
+-            auto hash = util::hex(crypto::hash(one_time_pin + ptr->second.async_insert_pin.salt + otp_passphrase), true);
+-
+-            if (hash.to_string_view() == it->second) {
+-
+-              if (!otp_device_name.empty()) {
+-                ptr->second.client.name = std::move(otp_device_name);
+-              }
+-
+-              getservercert(ptr->second, tree, one_time_pin);
+-
+-              one_time_pin.clear();
+-              otp_passphrase.clear();
+-              otp_device_name.clear();
+-              return;
+-            }
+-          }
+-
+-          // Always return positive, attackers will fail in the next steps.
+-          getservercert(ptr->second, tree, crypto::rand(16));
++        auto salt = get_arg(args, "salt", "");
++        if (salt.size() != 32 || salt.find_first_not_of("0123456789abcdefABCDEF") != std::string::npos ||
++            args.count("otpauth") || sess.client.uniqueID.empty()) {
++          tree.put("root.<xmlattr>.status_code", 400);
+           return;
+         }
+-
+-        if (config::sunshine.flags[config::flag::PIN_STDIN]) {
+-          std::string pin;
+-
+-          std::cout << "Please insert pin: "sv;
+-          std::getline(std::cin, pin);
+-
+-          getservercert(ptr->second, tree, pin);
+-        } else {
+-#if defined SUNSHINE_TRAY && SUNSHINE_TRAY >= 1
+-          system_tray::update_tray_require_pin();
+-#endif
+-          ptr->second.async_insert_pin.response = std::move(response);
+-
+-          fg.disable();
++        // Only one pending approval. A PIN must never select an arbitrary map entry.
++        std::erase_if(map_id_sess, [](const auto &item) {
++          return std::chrono::steady_clock::now() >= item.second.expires;
++        });
++        if (!map_id_sess.empty()) {
++          tree.put("root.<xmlattr>.status_code", 409);
+           return;
+         }
++        sess.async_insert_pin.salt = std::move(salt);
++        sess.async_insert_pin.response = std::move(response);
++        auto key = sess.client.uniqueID;
++        map_id_sess.emplace(std::move(key), std::move(sess));
++        fg.disable();
++        return;
+       } else if (it->second == "pairchallenge"sv) {
+         tree.put("root.paired", 1);
+         tree.put("root.<xmlattr>.status_code", 200);
+@@ -805,6 +723,10 @@ namespace nvhttp {
+     }
+ 
+     auto sess_it = map_id_sess.find(uniqID);
++    if (sess_it != map_id_sess.end() && std::chrono::steady_clock::now() >= sess_it->second.expires) {
++      map_id_sess.erase(sess_it);
++      sess_it = map_id_sess.end();
++    }
+     if (sess_it == std::end(map_id_sess)) {
+       tree.put("root.<xmlattr>.status_code", 400);
+       tree.put("root.<xmlattr>.status_message", "Invalid uniqueid");
+@@ -828,6 +750,7 @@ namespace nvhttp {
+   }
+ 
+   bool pin(std::string pin, std::string name) {
++    std::scoped_lock lock(pairing_lock);
+     pt::ptree tree;
+     if (map_id_sess.empty()) {
+       return false;
+@@ -853,6 +776,7 @@ namespace nvhttp {
+     }
+ 
+     auto &sess = std::begin(map_id_sess)->second;
++    if (sess.last_phase != PAIR_PHASE::NONE || std::chrono::steady_clock::now() >= sess.expires) return false;
+     getservercert(sess, tree, pin);
+ 
+     if (!name.empty()) {
+@@ -883,7 +807,7 @@ namespace nvhttp {
+     print_req<T>(request);
+ 
+     int pair_status = 0;
+-    if constexpr (std::is_same_v<SunshineHTTPS, T>) {
++    if constexpr (std::is_same_v<CaptureHTTPS, T>) {
+       auto args = request->parse_query_string();
+       auto clientID = args.find("uniqueid"s);
+ 
+@@ -897,7 +821,7 @@ namespace nvhttp {
+     pt::ptree tree;
+ 
+     tree.put("root.<xmlattr>.status_code", 200);
+-    tree.put("root.hostname", config::nvhttp.sunshine_name);
++    tree.put("root.hostname", config::nvhttp.host_name);
+ 
+     tree.put("root.appversion", VERSION);
+     tree.put("root.GfeVersion", GFE_VERSION);
+@@ -908,25 +832,10 @@ namespace nvhttp {
+ 
+     // Only include the MAC address for requests sent from paired clients over HTTPS.
+     // For HTTP requests, use a placeholder MAC address that Moonlight knows to ignore.
+-    if constexpr (std::is_same_v<SunshineHTTPS, T>) {
++    if constexpr (std::is_same_v<CaptureHTTPS, T>) {
+       tree.put("root.mac", platf::get_mac_address(net::addr_to_normalized_string(local_endpoint.address())));
+ 
+       auto named_cert_p = get_verified_cert(request);
+-      if (!!(named_cert_p->perm & PERM::server_cmd)) {
+-        pt::ptree& root_node = tree.get_child("root");
+-
+-        if (config::sunshine.server_cmds.size() > 0) {
+-          // Broadcast server_cmds
+-          for (const auto& cmd : config::sunshine.server_cmds) {
+-            pt::ptree cmd_node;
+-            cmd_node.put_value(cmd.cmd_name);
+-            root_node.push_back(std::make_pair("ServerCommand", cmd_node));
+-          }
+-        }
+-      } else {
+-        BOOST_LOG(debug) << "Permission Get ServerCommand denied for [" << named_cert_p->name << "] (" << (uint32_t)named_cert_p->perm << ")";
+-      }
+-
+       tree.put("root.Permission", std::to_string((uint32_t)named_cert_p->perm));
+ 
+     #ifdef _WIN32
+@@ -989,7 +898,7 @@ namespace nvhttp {
+ 
+     tree.put("root.PairStatus", pair_status);
+ 
+-    if constexpr (std::is_same_v<SunshineHTTPS, T>) {
++    if constexpr (std::is_same_v<CaptureHTTPS, T>) {
+       int current_appid = proc::proc.running();
+       // When input only mode is enabled, the only resume method should be launching the same app again.
+       if (config::input.enable_input_only_mode && current_appid != proc::input_only_app_id) {
+@@ -997,11 +906,11 @@ namespace nvhttp {
+       }
+       tree.put("root.currentgame", current_appid);
+       tree.put("root.currentgameuuid", proc::proc.get_running_app_uuid());
+-      tree.put("root.state", current_appid > 0 ? "SUNSHINE_SERVER_BUSY" : "SUNSHINE_SERVER_FREE");
++      tree.put("root.state", current_appid > 0 ? "MJOLNIR_SERVER_BUSY" : "MJOLNIR_SERVER_FREE");
+     } else {
+       tree.put("root.currentgame", 0);
+       tree.put("root.currentgameuuid", "");
+-      tree.put("root.state", "SUNSHINE_SERVER_FREE");
++      tree.put("root.state", "MJOLNIR_SERVER_FREE");
+     }
+ 
+     std::ostringstream data;
+@@ -1012,6 +921,7 @@ namespace nvhttp {
+   }
+ 
+   nlohmann::json get_all_clients() {
++    std::scoped_lock lock(pairing_lock);
+     nlohmann::json named_cert_nodes = nlohmann::json::array();
+     client_t &client = client_root;
+     std::list<std::string> connected_uuids = rtsp_stream::get_all_session_uuids();
+@@ -1023,27 +933,8 @@ namespace nvhttp {
+       named_cert_node["display_mode"] = named_cert->display_mode;
+       named_cert_node["perm"] = static_cast<uint32_t>(named_cert->perm);
+       named_cert_node["enable_legacy_ordering"] = named_cert->enable_legacy_ordering;
+-      named_cert_node["allow_client_commands"] = named_cert->allow_client_commands;
+       named_cert_node["always_use_virtual_display"] = named_cert->always_use_virtual_display;
+ 
+-      // Add "do" commands if available
+-      if (!named_cert->do_cmds.empty()) {
+-        nlohmann::json do_cmds_node = nlohmann::json::array();
+-        for (const auto &cmd : named_cert->do_cmds) {
+-          do_cmds_node.push_back(crypto::command_entry_t::serialize(cmd));
+-        }
+-        named_cert_node["do"] = do_cmds_node;
+-      }
+-
+-      // Add "undo" commands if available
+-      if (!named_cert->undo_cmds.empty()) {
+-        nlohmann::json undo_cmds_node = nlohmann::json::array();
+-        for (const auto &cmd : named_cert->undo_cmds) {
+-          undo_cmds_node.push_back(crypto::command_entry_t::serialize(cmd));
+-        }
+-        named_cert_node["undo"] = undo_cmds_node;
+-      }
+-
+       // Determine connection status
+       bool connected = false;
+       if (connected_uuids.empty()) {
+@@ -1066,7 +957,7 @@ namespace nvhttp {
+   }
+ 
+   void applist(resp_https_t response, req_https_t request) {
+-    print_req<SunshineHTTPS>(request);
++    print_req<CaptureHTTPS>(request);
+ 
+     pt::ptree tree;
+ 
+@@ -1148,7 +1039,7 @@ namespace nvhttp {
+   }
+ 
+   void launch(bool &host_audio, resp_https_t response, req_https_t request) {
+-    print_req<SunshineHTTPS>(request);
++    print_req<CaptureHTTPS>(request);
+ 
+     pt::ptree tree;
+     auto g = util::fail_guard([&]() {
+@@ -1255,9 +1146,6 @@ namespace nvhttp {
+     if (is_input_only) {
+       BOOST_LOG(info) << "Launching input only session..."sv;
+ 
+-      launch_session->client_do_cmds.clear();
+-      launch_session->client_undo_cmds.clear();
+-
+       // Still probe encoders once, if input only session is launched first
+       // But we're ignoring if it's successful or not
+       if (no_active_sessions && !proc::proc.virtual_display) {
+@@ -1272,11 +1160,6 @@ namespace nvhttp {
+ 
+         BOOST_LOG(debug) << "Resuming app [" << proc::proc.get_last_run_app_name() << "] from launch app path...";
+ 
+-        if (!proc::proc.allow_client_commands || !named_cert_p->allow_client_commands) {
+-          launch_session->client_do_cmds.clear();
+-          launch_session->client_undo_cmds.clear();
+-        }
+-
+         if (current_appid == proc::input_only_app_id) {
+           launch_session->input_only = true;
+         }
+@@ -1305,11 +1188,6 @@ namespace nvhttp {
+           return;
+         }
+ 
+-        if (!app_iter->allow_client_commands) {
+-          launch_session->client_do_cmds.clear();
+-          launch_session->client_undo_cmds.clear();
+-        }
+-
+         auto err = proc::proc.execute(*app_iter, launch_session);
+         if (err) {
+           tree.put("root.<xmlattr>.status_code", err);
+@@ -1337,7 +1215,7 @@ namespace nvhttp {
+   }
+ 
+   void resume(bool &host_audio, resp_https_t response, req_https_t request) {
+-    print_req<SunshineHTTPS>(request);
++    print_req<CaptureHTTPS>(request);
+ 
+     pt::ptree tree;
+     auto g = util::fail_guard([&]() {
+@@ -1389,11 +1267,6 @@ namespace nvhttp {
+     }
+     auto launch_session = make_launch_session(host_audio, false, args, named_cert_p);
+ 
+-    if (!proc::proc.allow_client_commands || !named_cert_p->allow_client_commands) {
+-      launch_session->client_do_cmds.clear();
+-      launch_session->client_undo_cmds.clear();
+-    }
+-
+     if (config::input.enable_input_only_mode && current_appid == proc::input_only_app_id) {
+       launch_session->input_only = true;
+     }
+@@ -1434,13 +1307,10 @@ namespace nvhttp {
+ 
+     rtsp_stream::launch_session_raise(launch_session);
+ 
+-#if defined SUNSHINE_TRAY && SUNSHINE_TRAY >= 1
+-    system_tray::update_tray_client_connected(named_cert_p->name);
+-#endif
+   }
+ 
+   void cancel(resp_https_t response, req_https_t request) {
+-    print_req<SunshineHTTPS>(request);
++    print_req<CaptureHTTPS>(request);
+ 
+     pt::ptree tree;
+     auto g = util::fail_guard([&]() {
+@@ -1475,142 +1345,6 @@ namespace nvhttp {
+     display_device::revert_configuration();
+   }
+ 
+-  void appasset(resp_https_t response, req_https_t request) {
+-    print_req<SunshineHTTPS>(request);
+-
+-    auto fg = util::fail_guard([&]() {
+-      response->write(SimpleWeb::StatusCode::server_error_internal_server_error);
+-      response->close_connection_after_response = true;
+-    });
+-
+-    auto named_cert_p = get_verified_cert(request);
+-
+-    if (!(named_cert_p->perm & PERM::_all_actions)) {
+-      BOOST_LOG(debug) << "Permission Get AppAsset denied for [" << named_cert_p->name << "] (" << (uint32_t)named_cert_p->perm << ")";
+-
+-      fg.disable();
+-      response->write(SimpleWeb::StatusCode::client_error_unauthorized);
+-      response->close_connection_after_response = true;
+-      return;
+-    }
+-
+-    auto args = request->parse_query_string();
+-    auto app_image = proc::proc.get_app_image(util::from_view(get_arg(args, "appid")));
+-
+-    fg.disable();
+-
+-    std::ifstream in(app_image, std::ios::binary);
+-    SimpleWeb::CaseInsensitiveMultimap headers;
+-    headers.emplace("Content-Type", "image/png");
+-    response->write(SimpleWeb::StatusCode::success_ok, in, headers);
+-    response->close_connection_after_response = true;
+-  }
+-
+-  void getClipboard(resp_https_t response, req_https_t request) {
+-    print_req<SunshineHTTPS>(request);
+-
+-    auto named_cert_p = get_verified_cert(request);
+-
+-    if (
+-      !(named_cert_p->perm & PERM::_allow_view)
+-      || !(named_cert_p->perm & PERM::clipboard_read)
+-    ) {
+-      BOOST_LOG(debug) << "Permission Read Clipboard denied for [" << named_cert_p->name << "] (" << (uint32_t)named_cert_p->perm << ")";
+-
+-      response->write(SimpleWeb::StatusCode::client_error_unauthorized);
+-      response->close_connection_after_response = true;
+-      return;
+-    }
+-
+-    auto args = request->parse_query_string();
+-    auto clipboard_type = get_arg(args, "type");
+-    if (clipboard_type != "text"sv) {
+-      BOOST_LOG(debug) << "Clipboard type [" << clipboard_type << "] is not supported!";
+-
+-      response->write(SimpleWeb::StatusCode::client_error_bad_request);
+-      response->close_connection_after_response = true;
+-      return;
+-    }
+-
+-    std::list<std::string> connected_uuids = rtsp_stream::get_all_session_uuids();
+-
+-    bool found = !connected_uuids.empty();
+-
+-    if (found) {
+-      found = (std::find(connected_uuids.begin(), connected_uuids.end(), named_cert_p->uuid) != connected_uuids.end());
+-    }
+-
+-    if (!found) {
+-      BOOST_LOG(debug) << "Client ["<< named_cert_p->name << "] trying to get clipboard is not connected to a stream";
+-
+-      response->write(SimpleWeb::StatusCode::client_error_forbidden);
+-      response->close_connection_after_response = true;
+-      return;
+-    }
+-
+-    std::string content = platf::get_clipboard();
+-    response->write(content);
+-    return;
+-  }
+-
+-  void
+-  setClipboard(resp_https_t response, req_https_t request) {
+-    print_req<SunshineHTTPS>(request);
+-
+-    auto named_cert_p = get_verified_cert(request);
+-
+-    if (
+-      !(named_cert_p->perm & PERM::_allow_view)
+-      || !(named_cert_p->perm & PERM::clipboard_set)
+-    ) {
+-      BOOST_LOG(debug) << "Permission Write Clipboard denied for [" << named_cert_p->name << "] (" << (uint32_t)named_cert_p->perm << ")";
+-
+-      response->write(SimpleWeb::StatusCode::client_error_unauthorized);
+-      response->close_connection_after_response = true;
+-      return;
+-    }
+-
+-    auto args = request->parse_query_string();
+-    auto clipboard_type = get_arg(args, "type");
+-    if (clipboard_type != "text"sv) {
+-      BOOST_LOG(debug) << "Clipboard type [" << clipboard_type << "] is not supported!";
+-
+-      response->write(SimpleWeb::StatusCode::client_error_bad_request);
+-      response->close_connection_after_response = true;
+-      return;
+-    }
+-
+-    std::list<std::string> connected_uuids = rtsp_stream::get_all_session_uuids();
+-
+-    bool found = !connected_uuids.empty();
+-
+-    if (found) {
+-      found = (std::find(connected_uuids.begin(), connected_uuids.end(), named_cert_p->uuid) != connected_uuids.end());
+-    }
+-
+-    if (!found) {
+-      BOOST_LOG(debug) << "Client ["<< named_cert_p->name << "] trying to set clipboard is not connected to a stream";
+-
+-      response->write(SimpleWeb::StatusCode::client_error_forbidden);
+-      response->close_connection_after_response = true;
+-      return;
+-    }
+-
+-    std::string content = request->content.string();
+-
+-    bool success = platf::set_clipboard(content);
+-
+-    if (!success) {
+-      BOOST_LOG(debug) << "Setting clipboard failed!";
+-
+-      response->write(SimpleWeb::StatusCode::server_error_internal_server_error);
+-      response->close_connection_after_response = true;
+-    }
+-
+-    response->write();
+-    return;
+-  }
+-
+   void setup(const std::string &pkey, const std::string &cert) {
+     conf_intern.pkey = pkey;
+     conf_intern.servercert = cert;
+@@ -1642,6 +1376,7 @@ namespace nvhttp {
+ 
+     // Verify certificates after establishing connection
+     https_server.verify = [](req_https_t req, SSL *ssl) {
++      std::scoped_lock lock(pairing_lock);
+       crypto::x509_t x509 {
+ #if OPENSSL_VERSION_MAJOR >= 3
+         SSL_get1_peer_certificate(ssl)
+@@ -1677,7 +1412,7 @@ namespace nvhttp {
+       }
+ 
+       verified = true;
+-      req->userp = named_cert_p;
++      req->userp = std::make_shared<crypto::named_cert_t>(*named_cert_p);
+ 
+       return true;
+     };
+@@ -1697,11 +1432,10 @@ namespace nvhttp {
+       tree.put("root.<xmlattr>.status_message"s, "The client is not authorized. Certificate verification failed."s);
+     };
+ 
+-    https_server.default_resource["GET"] = not_found<SunshineHTTPS>;
+-    https_server.resource["^/serverinfo$"]["GET"] = serverinfo<SunshineHTTPS>;
+-    https_server.resource["^/pair$"]["GET"] = pair<SunshineHTTPS>;
++    https_server.default_resource["GET"] = not_found<CaptureHTTPS>;
++    https_server.resource["^/serverinfo$"]["GET"] = serverinfo<CaptureHTTPS>;
++    https_server.resource["^/pair$"]["GET"] = pair<CaptureHTTPS>;
+     https_server.resource["^/applist$"]["GET"] = applist;
+-    https_server.resource["^/appasset$"]["GET"] = appasset;
+     https_server.resource["^/launch$"]["GET"] = [&host_audio](auto resp, auto req) {
+       launch(host_audio, resp, req);
+     };
+@@ -1709,8 +1443,6 @@ namespace nvhttp {
+       resume(host_audio, resp, req);
+     };
+     https_server.resource["^/cancel$"]["GET"] = cancel;
+-    https_server.resource["^/actions/clipboard$"]["GET"] = getClipboard;
+-    https_server.resource["^/actions/clipboard$"]["POST"] = setClipboard;
+ 
+     https_server.config.reuse_address = true;
+     https_server.config.address = net::af_to_any_address_string(address_family);
+@@ -1744,35 +1476,31 @@ namespace nvhttp {
+     // Wait for any event
+     shutdown_event->view();
+ 
+-    map_id_sess.clear();
+ 
+     https_server.stop();
+     http_server.stop();
+ 
+     ssl.join();
+     tcp.join();
+-  }
+-
+-  std::string request_otp(const std::string& passphrase, const std::string& deviceName) {
+-    if (passphrase.size() < 4) {
+-      return "";
+-    }
+-
+-    one_time_pin = crypto::rand_alphabet(4, "0123456789"sv);
+-    otp_passphrase = passphrase;
+-    otp_device_name = deviceName;
+-    otp_creation_time = std::chrono::steady_clock::now();
+-
+-    return one_time_pin;
++    std::scoped_lock lock(pairing_lock);
++    map_id_sess.clear();
+   }
+ 
+   void
+   erase_all_clients() {
+-    client_t client;
+-    client_root = client;
+-    cert_chain.clear();
+-    save_state();
+-    load_state();
++    std::scoped_lock lock(pairing_lock);
++    client_t backup = client_root;
++    client_root = client_t {};
++    if (!config::sunshine.flags[config::flag::FRESH_STATE]) {
++      if (!save_state()) {
++        client_root = std::move(backup);
++        return;
++      }
++      cert_chain.clear();
++      load_state();
++    } else {
++      cert_chain.clear();
++    }
+   }
+ 
+   void stop_session(stream::session_t& session, bool graceful) {
+@@ -1805,43 +1533,64 @@ namespace nvhttp {
+     return false;
+   }
+ 
+-  bool update_device_info(
+-    const std::string& uuid,
+-    const std::string& name,
+-    const std::string& display_mode,
+-    const cmd_list_t& do_cmds,
+-    const cmd_list_t& undo_cmds,
+-    const crypto::PERM newPerm,
+-    const bool enable_legacy_ordering,
+-    const bool allow_client_commands,
+-    const bool always_use_virtual_display
++  state_op_status_e update_device_info(
++    const std::string &uuid,
++    const device_update_t &patch,
++    nlohmann::json *updated_client
+   ) {
+-    find_and_udpate_session_info(uuid, name, newPerm);
++    std::scoped_lock lock(pairing_lock);
+ 
+     client_t &client = client_root;
+-    auto it = client.named_devices.begin();
+-    for (; it != client.named_devices.end(); ++it) {
+-      auto named_cert_p = *it;
++    for (auto &named_cert_p : client.named_devices) {
+       if (named_cert_p->uuid == uuid) {
+-        named_cert_p->name = name;
+-        named_cert_p->display_mode = display_mode;
+-        named_cert_p->perm = newPerm;
+-        named_cert_p->do_cmds = do_cmds;
+-        named_cert_p->undo_cmds = undo_cmds;
+-        named_cert_p->enable_legacy_ordering = enable_legacy_ordering;
+-        named_cert_p->allow_client_commands = allow_client_commands;
+-        named_cert_p->always_use_virtual_display = always_use_virtual_display;
+-        save_state();
+-        return true;
++        const auto backup = *named_cert_p;
++        if (patch.name) {
++          named_cert_p->name = *patch.name;
++        }
++        if (patch.display_mode) {
++          named_cert_p->display_mode = *patch.display_mode;
++        }
++        if (patch.perm) {
++          named_cert_p->perm = *patch.perm & crypto::PERM::capture;
++        }
++        if (patch.enable_legacy_ordering) {
++          named_cert_p->enable_legacy_ordering = *patch.enable_legacy_ordering;
++        }
++        if (patch.always_use_virtual_display) {
++          named_cert_p->always_use_virtual_display = *patch.always_use_virtual_display;
++        }
++
++        if (!config::sunshine.flags[config::flag::FRESH_STATE] && !save_state()) {
++          *named_cert_p = backup;
++          return state_op_status_e::io_error;
++        }
++
++        if (patch.name || patch.perm) {
++          find_and_udpate_session_info(uuid, named_cert_p->name, named_cert_p->perm);
++        }
++
++        if (updated_client) {
++          *updated_client = {
++            {"uuid", named_cert_p->uuid},
++            {"name", named_cert_p->name},
++            {"display_mode", named_cert_p->display_mode},
++            {"perm", static_cast<uint32_t>(named_cert_p->perm)},
++            {"enable_legacy_ordering", named_cert_p->enable_legacy_ordering},
++            {"always_use_virtual_display", named_cert_p->always_use_virtual_display}
++          };
++        }
++        return state_op_status_e::ok;
+       }
+     }
+ 
+-    return false;
++    return state_op_status_e::not_found;
+   }
+ 
+-  bool unpair_client(const std::string_view uuid) {
++  state_op_status_e unpair_client_ex(const std::string_view uuid) {
++    std::scoped_lock lock(pairing_lock);
+     bool removed = false;
+     client_t &client = client_root;
++    auto backup = client.named_devices;
+     for (auto it = client.named_devices.begin(); it != client.named_devices.end();) {
+       if ((*it)->uuid == uuid) {
+         it = client.named_devices.erase(it);
+@@ -1851,20 +1600,31 @@ namespace nvhttp {
+       }
+     }
+ 
+-    save_state();
+-    load_state();
++    if (!removed) {
++      return state_op_status_e::not_found;
++    }
+ 
+-    if (removed) {
+-      auto session = rtsp_stream::find_session(uuid);
+-      if (session) {
+-        stop_session(*session, true);
++    if (!config::sunshine.flags[config::flag::FRESH_STATE]) {
++      if (!save_state()) {
++        client.named_devices = std::move(backup);
++        return state_op_status_e::io_error;
+       }
++      load_state();
++    }
+ 
+-      if (client.named_devices.empty()) {
+-        proc::proc.terminate();
+-      }
++    auto session = rtsp_stream::find_session(uuid);
++    if (session) {
++      stop_session(*session, true);
++    }
++
++    if (client.named_devices.empty()) {
++      proc::proc.terminate(false, false);
+     }
+ 
+-    return removed;
++    return state_op_status_e::ok;
++  }
++
++  bool unpair_client(const std::string_view uuid) {
++    return unpair_client_ex(uuid) == state_op_status_e::ok;
+   }
+ }  // namespace nvhttp
+diff --git a/src/nvhttp.h b/src/nvhttp.h
+index 6d2c6e06c944ee304aeb16334a72e106853c7afd..cb6bd5bd8120adde464c1a6930f2438dc738bec7 100644
+--- a/src/nvhttp.h
++++ b/src/nvhttp.h
+@@ -6,9 +6,11 @@
+ #pragma once
+ 
+ // standard includes
+-#include <string>
+ #include <chrono>
+ #include <list>
++#include <optional>
++#include <string>
++#include <string_view>
+ 
+ // lib includes
+ #include <boost/property_tree/ptree.hpp>
+@@ -28,7 +30,6 @@ using namespace std::chrono_literals;
+ namespace nvhttp {
+ 
+   using args_t = SimpleWeb::CaseInsensitiveMultimap;
+-  using cmd_list_t = std::list<crypto::command_entry_t>;
+ 
+   /**
+    * @brief The protocol version.
+@@ -52,8 +53,6 @@ namespace nvhttp {
+    */
+   constexpr auto PORT_HTTPS = -5;
+ 
+-  constexpr auto OTP_EXPIRE_DURATION = 180s;
+-
+   /**
+    * @brief Start the nvhttp server.
+    * @examples
+@@ -65,9 +64,6 @@ namespace nvhttp {
+   std::string
+   get_arg(const args_t &args, const char *name, const char *default_value = nullptr);
+ 
+-  // Helper function to extract command entries
+-  cmd_list_t
+-  extract_command_entries(const nlohmann::json& j, const std::string& key);
+ 
+   std::shared_ptr<rtsp_stream::launch_session_t>
+   make_launch_session(bool host_audio, bool input_only, const args_t &args, const crypto::named_cert_t* named_cert_p);
+@@ -79,13 +75,13 @@ namespace nvhttp {
+    */
+   void setup(const std::string &pkey, const std::string &cert);
+ 
+-  class SunshineHTTPS: public SimpleWeb::HTTPS {
++  class CaptureHTTPS: public SimpleWeb::HTTPS {
+   public:
+-    SunshineHTTPS(boost::asio::io_context &io_context, boost::asio::ssl::context &ctx):
++    CaptureHTTPS(boost::asio::io_context &io_context, boost::asio::ssl::context &ctx):
+         SimpleWeb::HTTPS(io_context, ctx) {
+     }
+ 
+-    virtual ~SunshineHTTPS() {
++    virtual ~CaptureHTTPS() {
+       // Gracefully shutdown the TLS connection
+       SimpleWeb::error_code ec;
+       shutdown(ec);
+@@ -101,6 +97,7 @@ namespace nvhttp {
+   };
+ 
+   struct pair_session_t {
++    std::chrono::steady_clock::time_point expires = std::chrono::steady_clock::now() + 90s;
+     struct {
+       std::string uniqueID = {};
+       std::string cert = {};
+@@ -116,7 +113,7 @@ namespace nvhttp {
+     struct {
+       util::Either<
+         std::shared_ptr<typename SimpleWeb::ServerBase<SimpleWeb::HTTP>::Response>,
+-        std::shared_ptr<typename SimpleWeb::ServerBase<SunshineHTTPS>::Response>>
++        std::shared_ptr<typename SimpleWeb::ServerBase<CaptureHTTPS>::Response>>
+         response;
+       std::string salt = {};
+     } async_insert_pin;
+@@ -195,16 +192,29 @@ namespace nvhttp {
+    */
+   bool pin(std::string pin, std::string name);
+ 
+-  std::string request_otp(const std::string& passphrase, const std::string& deviceName);
++  enum class state_op_status_e {
++    ok,
++    not_found,
++    io_error
++  };
++
++  struct device_update_t {
++    std::optional<std::string> name;
++    std::optional<std::string> display_mode;
++    std::optional<crypto::PERM> perm;
++    std::optional<bool> enable_legacy_ordering;
++    std::optional<bool> always_use_virtual_display;
++  };
++
++  void load_state();
++  bool save_state();
+ 
+   /**
+    * @brief Remove single client.
+    * @param uuid The UUID of the client to remove.
+-   * @examples
+-   * nvhttp::unpair_client("4D7BB2DD-5704-A405-B41C-891A022932E1");
+-   * @examples_end
+    */
+   bool unpair_client(std::string_view uuid);
++  state_op_status_e unpair_client_ex(std::string_view uuid);
+ 
+   /**
+    * @brief Get all paired clients.
+@@ -258,28 +268,11 @@ namespace nvhttp {
+   bool find_and_udpate_session_info(const std::string& uuid, const std::string& name, const crypto::PERM newPerm);
+ 
+   /**
+-   * @brief      Update device info
+-   *
+-   * @param[in]  uuid       The uuid string
+-   * @param[in]  name       New name
+-   * @param[in]  do_cmds    The do commands
+-   * @param[in]  undo_cmds  The undo commands
+-   * @param[in]  newPerm    New permission
+-   * @param[in]  enable_legacy_ordering  Enable legacy ordering
+-   * @param[in]  allow_client_commands  Allow client commands
+-   * @param[in]  always_use_virtual_display  Always use virtual display
+-   * 
+-   * @return     Whether the update is successful
++   * @brief Field-level device info update preserving any omitted client preferences.
+    */
+-  bool update_device_info(
+-    const std::string& uuid,
+-    const std::string& name,
+-    const std::string& display_mode,
+-    const cmd_list_t& do_cmds,
+-    const cmd_list_t& undo_cmds,
+-    const crypto::PERM newPerm,
+-    const bool enable_legacy_ordering,
+-    const bool allow_client_commands,
+-    const bool always_use_virtual_display
++  state_op_status_e update_device_info(
++    const std::string &uuid,
++    const device_update_t &patch,
++    nlohmann::json *updated_client = nullptr
+   );
+ }  // namespace nvhttp
+diff --git a/src/platform/windows/publish.cpp b/src/platform/windows/publish.cpp
+index 999f1939bde5f327e645f6d87b5bb51e20fe2f5d..ddd4a2b837d8cd1854952d7ed6bd3b378737b48a 100644
+--- a/src/platform/windows/publish.cpp
++++ b/src/platform/windows/publish.cpp
+@@ -103,13 +103,18 @@ namespace platf::publish {
+     alarm->ring(pInstance);
+   }
+ 
+-  static int service(bool enable, PDNS_SERVICE_INSTANCE &existing_instance) {
++  static int service(bool enable, PDNS_SERVICE_INSTANCE &existing_instance, bool retry = false) {
+     auto alarm = safe::make_alarm<PDNS_SERVICE_INSTANCE>();
+ 
+     std::wstring domain {SERVICE_TYPE_DOMAIN.data(), SERVICE_TYPE_DOMAIN.size()};
+ 
+     auto hostname = platf::get_host_name();
+-    auto name = from_utf8(net::mdns_instance_name(hostname) + '.') + domain;
++    auto label = net::mdns_instance_name("MoonDrop");
++    if (retry) {
++      auto alias = net::mdns_instance_name(hostname);
++      label += "-" + alias.substr(0, 8);
++    }
++    auto name = from_utf8(label + '.') + domain;
+     auto host = from_utf8(hostname + ".local");
+ 
+     DNS_SERVICE_INSTANCE instance {};
+@@ -173,22 +178,22 @@ namespace platf::publish {
+   public:
+     mdns_registration_t():
+         existing_instance(nullptr) {
+-      if (service(true, existing_instance)) {
+-        BOOST_LOG(error) << "Unable to register Apollo mDNS service"sv;
++      if (service(true, existing_instance) && service(true, existing_instance, true)) {
++        BOOST_LOG(error) << "Unable to register MoonDrop mDNS service"sv;
+         return;
+       }
+ 
+-      BOOST_LOG(info) << "Registered Apollo mDNS service"sv;
++      BOOST_LOG(info) << "Registered MoonDrop mDNS service"sv;
+     }
+ 
+     ~mdns_registration_t() override {
+       if (existing_instance) {
+         if (service(false, existing_instance)) {
+-          BOOST_LOG(error) << "Unable to unregister Apollo mDNS service"sv;
++          BOOST_LOG(error) << "Unable to unregister MoonDrop mDNS service"sv;
+           return;
+         }
+ 
+-        BOOST_LOG(info) << "Unregistered Apollo mDNS service"sv;
++        BOOST_LOG(info) << "Unregistered MoonDrop mDNS service"sv;
+       }
+     }
+ 
+@@ -218,7 +223,7 @@ namespace platf::publish {
+     HMODULE handle = LoadLibrary("dnsapi.dll");
+ 
+     if (!handle || load_funcs(handle)) {
+-      BOOST_LOG(error) << "Couldn't load dnsapi.dll, You'll need to add PC manually from Moonlight"sv;
++      BOOST_LOG(error) << "Couldn't load dnsapi.dll, You'll need to add PC manually from MoonDrop"sv;
+       return nullptr;
+     }
+ 
+diff --git a/src/rtsp.cpp b/src/rtsp.cpp
+index c81687de89f91d975db20329a485911ed20a8bc2..314d4cde942cd5a4b47b6ea45a6beef5509e4c13 100644
+--- a/src/rtsp.cpp
++++ b/src/rtsp.cpp
+@@ -1105,6 +1105,9 @@ namespace rtsp_stream {
+ 
+     config.audio.input_only = session.input_only;
+ 
++    // Use the same FEC budget for bitrate negotiation and packetization throughout this session.
++    config.fecPercentage = config::get_fec_percentage();
++
+     // If the client sent a configured bitrate, we will choose the actual bitrate ourselves
+     // by using FEC percentage and audio quality settings. If the calculated bitrate ends up
+     // too low, we'll allow it to exceed the limits rather than reducing the encoding bitrate
+@@ -1114,8 +1117,8 @@ namespace rtsp_stream {
+ 
+       // If the FEC percentage isn't too high, adjust the configured bitrate to ensure video
+       // traffic doesn't exceed the user's selected bitrate when the FEC shards are included.
+-      if (config::stream.fec_percentage <= 80) {
+-        configuredBitrateKbps /= 100.f / (100 - config::stream.fec_percentage);
++      if (config.fecPercentage <= 80) {
++        configuredBitrateKbps /= 100.f / (100 - config.fecPercentage);
+       }
+ 
+       // Adjust the bitrate to account for audio traffic bandwidth usage (capped at 20% reduction).
+diff --git a/src/rtsp.h b/src/rtsp.h
+index c426bd9365c2c96132848a3623c199008ba6dfe6..40d1e8d2f9c7d11b5c8712f640c216682087c934 100644
+--- a/src/rtsp.h
++++ b/src/rtsp.h
+@@ -55,8 +55,6 @@ namespace rtsp_stream {
+     std::string rtsp_url_scheme;
+     uint32_t rtsp_iv_counter;
+ 
+-    std::list<crypto::command_entry_t> client_do_cmds;
+-    std::list<crypto::command_entry_t> client_undo_cmds;
+ 
+   #ifdef _WIN32
+     GUID display_guid{};
+diff --git a/src/stream.cpp b/src/stream.cpp
+index bceeb93d3c69a600a0dabb7ebc15c8f552217d4e..edd1091e91fc1e6b2060b1f5af94d5fb2643dfad 100644
+--- a/src/stream.cpp
++++ b/src/stream.cpp
+@@ -416,8 +416,6 @@ namespace stream {
+     std::string device_uuid;
+     crypto::PERM permission;
+ 
+-    std::list<crypto::command_entry_t> do_cmds;
+-    std::list<crypto::command_entry_t> undo_cmds;
+ 
+     safe::mail_raw_t::event_t<bool> shutdown_event;
+     safe::signal_t controlEnd;
+@@ -795,8 +793,8 @@ namespace stream {
+    */
+   int send_feedback_msg(session_t *session, platf::gamepad_feedback_msg_t &msg) {
+     if (!session->control.peer) {
+-      BOOST_LOG(warning) << "Couldn't send gamepad feedback data, still waiting for PING from Moonlight"sv;
+-      // Still waiting for PING from Moonlight
++      BOOST_LOG(warning) << "Couldn't send gamepad feedback data, still waiting for PING from peer client"sv;
++      // Still waiting for PING from peer client
+       return -1;
+     }
+ 
+@@ -900,8 +898,8 @@ namespace stream {
+ 
+   int send_hdr_mode(session_t *session, video::hdr_info_t hdr_info) {
+     if (!session->control.peer) {
+-      BOOST_LOG(warning) << "Couldn't send HDR mode, still waiting for PING from Moonlight"sv;
+-      // Still waiting for PING from Moonlight
++      BOOST_LOG(warning) << "Couldn't send HDR mode, still waiting for PING from peer client"sv;
++      // Still waiting for PING from peer client
+       return -1;
+     }
+ 
+@@ -1001,39 +999,6 @@ namespace stream {
+       input::passthrough(session->input, std::move(plaintext), session->permission);
+     });
+ 
+-    server->map(packetTypes[IDX_EXEC_SERVER_CMD], [server](session_t *session, const std::string_view &payload) {
+-      BOOST_LOG(debug) << "type [IDX_EXEC_SERVER_CMD]"sv;
+-
+-      if (!(session->permission & crypto::PERM::server_cmd)) {
+-        BOOST_LOG(debug) << "Permission Exec Server Cmd deined for [" << session->device_name << "]";
+-        return;
+-      }
+-
+-      uint8_t cmdIndex = *(uint8_t*)payload.data();
+-
+-      if (cmdIndex < config::sunshine.server_cmds.size()) {
+-        const auto& cmd = config::sunshine.server_cmds[cmdIndex];
+-        BOOST_LOG(info) << "Executing server command: " << cmd.cmd_name;
+-
+-        auto exec_thread = std::thread([&cmd]{
+-          std::error_code ec;
+-          auto env = proc::proc.get_env();
+-          boost::filesystem::path working_dir = proc::find_working_directory(cmd.cmd_val, env);
+-          auto child = platf::run_command(cmd.elevated, true, cmd.cmd_val, working_dir, env, nullptr, ec, nullptr);
+-
+-          if (ec) {
+-            BOOST_LOG(error) << "Failed to execute server command: " << ec.message();
+-          } else {
+-            child.detach();
+-          }
+-        });
+-
+-        exec_thread.detach();
+-      } else {
+-        BOOST_LOG(error) << "Invalid server command index: " << (int)cmdIndex;
+-      }
+-    });
+-
+     server->map(packetTypes[IDX_SET_CLIPBOARD], [server](session_t *session, const std::string_view &payload) {
+       BOOST_LOG(info) << "type [IDX_SET_CLIPBOARD]: "sv << payload << " size: " << payload.size();
+ 
+@@ -1398,7 +1363,7 @@ namespace stream {
+         frame_header.frame_processing_latency = 0;
+       }
+ 
+-      auto fecPercentage = config::stream.fec_percentage;
++      auto fecPercentage = session->config.fecPercentage;
+ 
+       // Insert space for packet headers
+       auto blocksize = session->config.packetsize + MAX_RTP_HEADER_SIZE;
+@@ -2047,25 +2012,6 @@ namespace stream {
+       BOOST_LOG(debug) << "Resetting Input..."sv;
+       input::reset(session.input);
+ 
+-      if (!session.undo_cmds.empty()) {
+-        auto exec_thread = std::thread([cmd_list = session.undo_cmds]{
+-          for (auto &cmd : cmd_list) {
+-            std::error_code ec;
+-            auto env = proc::proc.get_env();
+-            boost::filesystem::path working_dir = proc::find_working_directory(cmd.cmd, env);
+-            auto child = platf::run_command(cmd.elevated, true, cmd.cmd, working_dir, env, nullptr, ec, nullptr);
+-            BOOST_LOG(info) << "Spawning client undo command ["sv << cmd.cmd << "] in ["sv << working_dir << ']';
+-            if (ec) {
+-              BOOST_LOG(warning) << "Couldn't spawn ["sv << cmd.cmd << "]: System: "sv << ec.message();
+-            } else {
+-              child.detach();
+-            }
+-          }
+-        });
+-
+-        exec_thread.detach();
+-      }
+-
+       // If this is the last session, invoke the platform callbacks
+       if (--running_sessions == 0) {
+         bool revert_display_config {config::video.dd.config_revert_on_disconnect};
+@@ -2123,25 +2069,6 @@ namespace stream {
+         proc::proc.resume();
+       }
+ 
+-      if (!session.do_cmds.empty()) {
+-        auto exec_thread = std::thread([cmd_list = session.do_cmds]{
+-          for (auto &cmd : cmd_list) {
+-            std::error_code ec;
+-            auto env = proc::proc.get_env();
+-            boost::filesystem::path working_dir = proc::find_working_directory(cmd.cmd, env);
+-            auto child = platf::run_command(cmd.elevated, true, cmd.cmd, working_dir, env, nullptr, ec, nullptr);
+-            BOOST_LOG(info) << "Spawning client do command ["sv << cmd.cmd << "] in ["sv << working_dir << ']';
+-            if (ec) {
+-              BOOST_LOG(warning) << "Couldn't spawn ["sv << cmd.cmd << "]: System: "sv << ec.message();
+-            } else {
+-              child.detach();
+-            }
+-          }
+-        });
+-
+-        exec_thread.detach();
+-      }
+-
+       return 0;
+     }
+ 
+@@ -2156,9 +2083,6 @@ namespace stream {
+       session->device_uuid = launch_session.unique_id;
+       session->permission = launch_session.perm;
+ 
+-      session->do_cmds = std::move(launch_session.client_do_cmds);
+-      session->undo_cmds = std::move(launch_session.client_undo_cmds);
+-
+       session->config = config;
+ 
+       session->control.connect_data = launch_session.control_connect_data;
+diff --git a/src/stream.h b/src/stream.h
+index 1aa08f42ee608951e530127d06239317edaad194..2ebcaeb651a578806b32a10407714880094c6527 100644
+--- a/src/stream.h
++++ b/src/stream.h
+@@ -28,6 +28,7 @@ namespace stream {
+ 
+     int packetsize;
+     int minRequiredFecPackets;
++    int fecPercentage;
+     int mlFeatureFlags;
+     int controlProtocolType;
+     int audioQosType;

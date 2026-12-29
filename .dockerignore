@@ -1,0 +1,12 @@
+# Only the Rust workspace is needed. Exclude local builds and deployment secrets.
+**
+!Cargo.toml
+!Cargo.lock
+!crates/
+!crates/**
+**/*.db*
+**/*.pem
+**/*.key
+**/.env
+**/daemon.toml
+**/coord.toml

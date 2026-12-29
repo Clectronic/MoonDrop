@@ -1,0 +1,10 @@
+# 替换域名。Docker 使用内部服务名，systemd 部署改为 127.0.0.1:29880。
+os.example.com {
+    tls {
+        issuer acme {
+            dir https://acme-v02.api.letsencrypt.org/directory
+        }
+    }
+    # 明文仅限受信的内部网络。关闭 coord.toml 中的两个 TLS 路径。
+    reverse_proxy http://coord:29880
+}

@@ -1,0 +1,68 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/moondrop-core",
+    "crates/moondrop-coord",
+    "crates/moondrop-mesh",
+    "crates/moondrop-stream-core",
+    "crates/moondrop-client-core",
+    "crates/moondrop-mobile-ffi",
+    "crates/moondrop-player",
+    "crates/moondrop-terminal",
+    "crates/moondrop-daemon",
+    "crates/moondrop-ui",
+    "crates/moondrop-installer",
+]
+
+[workspace.package]
+edition = "2021"
+version = "3.0.0"
+
+[workspace.dependencies]
+moondrop-core = { path = "crates/moondrop-core" }
+moondrop-mesh = { path = "crates/moondrop-mesh" }
+moondrop-stream-core = { path = "crates/moondrop-stream-core" }
+moondrop-client-core = { path = "crates/moondrop-client-core" }
+moondrop-player = { path = "crates/moondrop-player" }
+moondrop-terminal = { path = "crates/moondrop-terminal" }
+anyhow = "1"
+argon2 = "0.5"
+axum = "0.8"
+base64 = "0.22"
+clap = { version = "4.5", features = ["derive"] }
+dirs = "6"
+ed25519-dalek = { version = "2.2", features = ["rand_core"] }
+hex = "0.4"
+hmac = "0.12"
+hyper-util = { version = "0.1", features = ["server-auto", "tokio", "service"] }
+jsonwebtoken = { version = "10", default-features = false, features = ["rust_crypto"] }
+rand = "0.8"
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+rusqlite = { version = "0.37", features = ["bundled"] }
+rustls = { version = "0.23", default-features = false, features = ["std", "ring", "tls12"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+subtle = "2.6"
+tar = "0.4.45"
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time", "sync", "net", "io-util"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+toml = "0.9"
+uuid = { version = "1", features = ["v4"] }
+futures-util = "0.3"
+hostname = "0.4"
+ipnet = "2"
+network-interface = "2"
+socket2 = "0.6"
+tokio-util = { version = "0.7", features = ["rt", "io"] }
+tracing = "0.1"
+tracing-subscriber = "0.3"
+thiserror = "2"
+url = "2.5"
+quick-xml = "0.38.3"
+zeroize = { version = "1.8", features = ["derive"] }
+windows = "0.61"
+windows-service = "0.8"

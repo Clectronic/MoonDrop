@@ -1,0 +1,25 @@
+# 复制成 coord.toml。两站共享同一对密钥，每项用 openssl rand -hex 32 独立生成。
+# 空 jwt_secret 会阻止启动。请在首个 [[mesh_relays]] 之前填写全部顶层配置。
+role = "Primary"
+listen_addr = "0.0.0.0:29880"
+db_path = "/var/lib/moondrop/coord.db"
+public_base_url = "https://cn.example.com:29880"
+sync_secret = ""
+jwt_secret = ""
+
+# 裸 IP 模式首次运行会自动生成并保存自签证书。Caddy 模式同时注释下面两行。
+tls_cert_path = "/var/lib/moondrop/coord.pem"
+tls_key_path = "/var/lib/moondrop/coord-key.pem"
+
+# 替换为两台中继的可达地址。客户端按 priority 从小到大写入 peer。
+[[mesh_relays]]
+name = "Domestic Primary"
+region = "Domestic"
+url = "tcp://cn.example.com:11010"
+priority = 10
+
+[[mesh_relays]]
+name = "Overseas Backup"
+region = "Overseas"
+url = "tcp://os.example.com:11010"
+priority = 20

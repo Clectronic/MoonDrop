@@ -1,0 +1,23 @@
+[package]
+name = "moondrop-mobile-ffi"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[lib]
+name = "moondrop_mobile"
+crate-type = ["rlib", "cdylib"]
+
+[dependencies]
+moondrop-core.workspace = true
+moondrop-stream-core.workspace = true
+moondrop-client-core.workspace = true
+moondrop-mesh.workspace = true
+moondrop-terminal.workspace = true
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+zeroize.workspace = true

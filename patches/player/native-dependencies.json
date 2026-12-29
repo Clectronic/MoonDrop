@@ -1,0 +1,270 @@
+{
+  "track": "P",
+  "status": "native-dependencies-only",
+  "created": "2026-12-27T00:20:59.5123950+08:00",
+  "vcpkg": "41536654189961b6bf8ff603207f7efc2cf98ca3",
+  "protocol": "b9260364ceec3cdf41cd617aab11a7a0bdbdbc6c",
+  "submodules": [
+    " dc2b340ad5014bdda041b331a118410569475e04 enet (v1.3.15-120-gdc2b340)",
+    " 5c1685d972b1b8c9d1d11891d13b446b38d37415 nanors (heads/master)"
+  ],
+  "files": [
+    {
+      "path": "F:\\moondrop-build-cache\\build\\protocol\\x64-Release\\moonlight-common-c.lib",
+      "sha256": "225d1ef731bf04c420fde9d612ef837140468e0ab718afed2416779bb5e92466"
+    },
+    {
+      "path": "F:\\moondrop-build-cache\\build\\protocol\\x64-Release\\enet\\enet.lib",
+      "sha256": "ecf4b01e3d93fe64899f3e1f5731bdf24004e69e374aa019fc748a03f7cebca3"
+    },
+    {
+      "path": "F:\\moondrop-build-cache\\vcpkg\\installed\\x64-windows-static-md\\lib\\libexpatMD.lib",
+      "sha256": "82539c4f477a76c52f5326c3b5481b111c2393bf50d8823bcee01d1d4386aa6b"
+    },
+    {
+      "path": "F:\\moondrop-build-cache\\vcpkg\\installed\\x64-windows-static-md\\lib\\libssl.lib",
+      "sha256": "9a5ae7fb50bfddce226ea9c415cbcd9f25eb08ec7e972becd847a4df1de7433d"
+    },
+    {
+      "path": "F:\\moondrop-build-cache\\vcpkg\\installed\\x64-windows-static-md\\lib\\libcrypto.lib",
+      "sha256": "038e45cc357f78fb9031c9c71d86fb343a74da2c25ad5ae4727f2c355e51b6bb"
+    },
+    {
+      "path": "F:\\moondrop-build-cache\\deps\\ffmpeg\\msvc\\avcodec.lib",
+      "sha256": "5ebbc8ec8e6e5367f65b4bf853d4fbca75b2de46b539afca9a935a3bdc1bb091"
+    },
+    {
+      "path": "F:\\moondrop-build-cache\\deps\\ffmpeg\\msvc\\avutil.lib",
+      "sha256": "a4b0ffbda998c92491f6bc3713d9d906341eff068786421f82a74ed0afdc4d17"
+    },
+    {
+      "path": "F:\\moondrop-build-cache\\deps\\ffmpeg\\bin\\avcodec-63.dll",
+      "sha256": "ec48b8bc62f6e9b2bb96b59d805a6e8bc6af82fd26b8d04e87d5bdb49fcc6307"
+    },
+    {
+      "path": "F:\\moondrop-build-cache\\deps\\ffmpeg\\bin\\avutil-61.dll",
+      "sha256": "d163d27fb78d4d1c820da3f2604590bfc384328b5ec0cbec5b8751fcb4862b50"
+    },
+    {
+      "path": "F:\\moondrop-build-cache\\deps\\ffmpeg\\bin\\swresample-7.dll",
+      "sha256": "8621d32e6aa38ae1f70b096ed66fc3f22c6fe60bb6a8eacbe4d176e8890eaa64"
+    },
+    {
+      "path": "F:\\moondrop-build-cache\\tmp-player\\ffmpeg-n9.1-63-g97bfcd7fe3-win64-lgpl-shared-9.1.zip",
+      "sha256": "c87b9288b5b292f679f3da9ee9a2db9a32fada9166c6f491326b463c5e375494"
+    },
+    {
+      "path": "F:\\moondrop-build-cache\\target-player\\debug\\build\\opusic-sys\\60fbcdfcd9737e25\\out\\lib\\opus.lib",
+      "sha256": "0b6b6b2328708c138c047e9c84796ebc84cf5a25e3be9b503829254ef0849679"
+    }
+  ],
+  "linkCommand": "C:\\Windows\\system32\\cmd.exe /C \"cd . && \"C:\\Program Files (x86)\\Microsoft Visual Studio\\2022\\BuildTools\\Common7\\IDE\\CommonExtensions\\Microsoft\\CMake\\CMake\\bin\\cmake.exe\" -E vs_link_exe --msvc-ver=1944 --intdir=CMakeFiles\\player_probe.dir --rc=C:\\PROGRA~2\\WI3CF2~1\\10\\bin\\100261~1.0\\x64\\rc.exe --mt=C:\\PROGRA~2\\WI3CF2~1\\10\\bin\\100261~1.0\\x64\\mt.exe --manifests  -- C:\\PROGRA~2\\MICROS~4\\2022\\BUILDT~1\\VC\\Tools\\MSVC\\1444~1.352\\bin\\Hostx64\\x64\\link.exe /nologo CMakeFiles\\player_probe.dir\\F_\\moondrop-build-cache\\tmp-player\\link-probe.c.obj  /out:player_probe.exe /implib:player_probe.lib /pdb:player_probe.pdb /version:0.0 /machine:x64 /INCREMENTAL:NO /subsystem:console  moonlight-common-c.lib  ws2_32.lib  winmm.lib  crypt32.lib  advapi32.lib  user32.lib  bcrypt.lib  enet\\enet.lib  ws2_32.lib  winmm.lib  F:\\moondrop-build-cache\\vcpkg\\installed\\x64-windows-static-md\\lib\\libssl.lib  F:\\moondrop-build-cache\\vcpkg\\installed\\x64-windows-static-md\\lib\\libcrypto.lib  F:\\moondrop-build-cache\\vcpkg\\installed\\x64-windows-static-md\\lib\\libexpatMD.lib  kernel32.lib user32.lib gdi32.lib winspool.lib shell32.lib ole32.lib oleaut32.lib uuid.lib comdlg32.lib advapi32.lib && C:\\Windows\\system32\\cmd.exe /C \"cd /D F:\\moondrop-build-cache\\build\\protocol\\x64-Release && F:\\moondrop-build-cache\\vcpkg\\vcpkg.exe z-applocal --target-binary=F:/moondrop-build-cache/build/protocol/x64-Release/player_probe.exe --installed-bin-dir=F:/moondrop-build-cache/vcpkg/installed/x64-windows-static-md/bin\"\"",
+  "cmakeLinkLibraries": [
+    "moonlight-common-c.lib",
+    "ws2_32.lib",
+    "winmm.lib",
+    "crypt32.lib",
+    "advapi32.lib",
+    "user32.lib",
+    "bcrypt.lib",
+    "enet\\enet.lib",
+    "ws2_32.lib",
+    "winmm.lib",
+    "F:\\moondrop-build-cache\\vcpkg\\installed\\x64-windows-static-md\\lib\\libssl.lib",
+    "F:\\moondrop-build-cache\\vcpkg\\installed\\x64-windows-static-md\\lib\\libcrypto.lib",
+    "F:\\moondrop-build-cache\\vcpkg\\installed\\x64-windows-static-md\\lib\\libexpatMD.lib",
+    "kernel32.lib user32.lib gdi32.lib winspool.lib shell32.lib ole32.lib oleaut32.lib uuid.lib comdlg32.lib advapi32.lib"
+  ],
+  "protocolCompile": [
+    "  DEFINES = -DHAS_SOCKLEN_T -DNDEBUG -DXML_STATIC",
+    "  FLAGS = /DWIN32 /D_WINDOWS /O2 /Ob2 /DNDEBUG -std:c11 -MD /W3 /wd4100 /wd4232 /wd5105 /WX /experimental:c11atomics"
+  ],
+  "delayLoad": [
+    "avcodec-63.dll",
+    "avutil-61.dll"
+  ],
+  "runtime": {
+    "avcodec-63.dll": {
+      "sha256": "EC48B8BC62F6E9B2BB96B59D805A6E8BC6AF82FD26B8D04E87D5BDB49FCC6307",
+      "imports": [
+        "ADVAPI32.dll",
+        "bcrypt.dll",
+        "d2d1.dll",
+        "DNSAPI.dll",
+        "DWrite.dll",
+        "GDI32.dll",
+        "IPHLPAPI.DLL",
+        "KERNEL32.dll",
+        "MSIMG32.dll",
+        "api-ms-win-crt-conio-l1-1-0.dll",
+        "api-ms-win-crt-convert-l1-1-0.dll",
+        "api-ms-win-crt-environment-l1-1-0.dll",
+        "api-ms-win-crt-filesystem-l1-1-0.dll",
+        "api-ms-win-crt-heap-l1-1-0.dll",
+        "api-ms-win-crt-locale-l1-1-0.dll",
+        "api-ms-win-crt-math-l1-1-0.dll",
+        "api-ms-win-crt-multibyte-l1-1-0.dll",
+        "api-ms-win-crt-private-l1-1-0.dll",
+        "api-ms-win-crt-process-l1-1-0.dll",
+        "api-ms-win-crt-runtime-l1-1-0.dll",
+        "api-ms-win-crt-stdio-l1-1-0.dll",
+        "api-ms-win-crt-string-l1-1-0.dll",
+        "api-ms-win-crt-time-l1-1-0.dll",
+        "api-ms-win-crt-utility-l1-1-0.dll",
+        "ntdll.dll",
+        "ole32.dll",
+        "RPCRT4.dll",
+        "SHELL32.dll",
+        "SHLWAPI.dll",
+        "api-ms-win-core-synch-l1-2-0.dll",
+        "USER32.dll",
+        "USERENV.dll",
+        "USP10.dll",
+        "WS2_32.dll",
+        "bcryptprimitives.dll",
+        "kernel32.dll",
+        "kernel32.dll",
+        "ntdll.dll",
+        "ws2_32.dll",
+        "avutil-61.dll",
+        "swresample-7.dll"
+      ]
+    },
+    "avutil-61.dll": {
+      "sha256": "D163D27FB78D4D1C820DA3F2604590BFC384328B5EC0CBEC5B8751FCB4862B50",
+      "imports": [
+        "ADVAPI32.dll",
+        "bcrypt.dll",
+        "CFGMGR32.dll",
+        "KERNEL32.dll",
+        "api-ms-win-crt-convert-l1-1-0.dll",
+        "api-ms-win-crt-environment-l1-1-0.dll",
+        "api-ms-win-crt-filesystem-l1-1-0.dll",
+        "api-ms-win-crt-heap-l1-1-0.dll",
+        "api-ms-win-crt-locale-l1-1-0.dll",
+        "api-ms-win-crt-math-l1-1-0.dll",
+        "api-ms-win-crt-private-l1-1-0.dll",
+        "api-ms-win-crt-runtime-l1-1-0.dll",
+        "api-ms-win-crt-stdio-l1-1-0.dll",
+        "api-ms-win-crt-string-l1-1-0.dll",
+        "api-ms-win-crt-time-l1-1-0.dll",
+        "api-ms-win-crt-utility-l1-1-0.dll",
+        "ole32.dll",
+        "USER32.dll"
+      ]
+    },
+    "swresample-7.dll": {
+      "sha256": "8621D32E6AA38AE1F70B096ED66FC3F22C6FE60BB6A8EACBE4D176E8890EAA64",
+      "imports": [
+        "KERNEL32.dll",
+        "api-ms-win-crt-convert-l1-1-0.dll",
+        "api-ms-win-crt-environment-l1-1-0.dll",
+        "api-ms-win-crt-filesystem-l1-1-0.dll",
+        "api-ms-win-crt-heap-l1-1-0.dll",
+        "api-ms-win-crt-locale-l1-1-0.dll",
+        "api-ms-win-crt-math-l1-1-0.dll",
+        "api-ms-win-crt-private-l1-1-0.dll",
+        "api-ms-win-crt-runtime-l1-1-0.dll",
+        "api-ms-win-crt-stdio-l1-1-0.dll",
+        "api-ms-win-crt-string-l1-1-0.dll",
+        "api-ms-win-crt-time-l1-1-0.dll",
+        "api-ms-win-crt-utility-l1-1-0.dll",
+        "avutil-61.dll"
+      ]
+    }
+  },
+  "abi": [
+    "avcodec=4135013 avutil=4002660",
+    "DECODE_UNIT.bufferList 64 48",
+    "STREAM_CONFIGURATION.encryptionFlags 80 44",
+    "HTTP_REQUEST_DATA.postBodyLength 64 56",
+    "AVFrame.data 424 0",
+    "AVFrame.linesize 424 64",
+    "AVFrame.crop_left 424 360",
+    "AVD3D11VADeviceContext.device 64 0",
+    "AVD3D11VAFramesContext.BindFlags 24 8",
+    "h264 D3D11VA methods=3",
+    "hevc D3D11VA methods=3",
+    "av1 D3D11VA methods=3",
+    "D3D11VA device status=0"
+  ],
+  "nativeProbe": [
+    "Generating custom client key: RSA 2048",
+    "Pairing with server generation: 7",
+    "CN=MoonDrop, corever=1, pairing cancelled=-5, OpenSSL 3.5.10 1 Dec 2026, expat_2.11.0"
+  ],
+  "frameComparisons": [
+    {
+      "sample": "h264",
+      "matchedFrames": 12,
+      "adapter": "default",
+      "decoder": "FFmpeg CLI D3D11VA",
+      "reference": "software",
+      "size": "640x360",
+      "rate": 60,
+      "readback": "test only"
+    },
+    {
+      "sample": "hevc",
+      "matchedFrames": 12,
+      "adapter": "default",
+      "decoder": "FFmpeg CLI D3D11VA",
+      "reference": "software",
+      "size": "640x360",
+      "rate": 60,
+      "readback": "test only"
+    },
+    {
+      "sample": "obu",
+      "matchedFrames": 12,
+      "adapter": "default",
+      "decoder": "FFmpeg CLI D3D11VA",
+      "reference": "software",
+      "size": "640x360",
+      "rate": 60,
+      "readback": "test only"
+    },
+    {
+      "sample": "yuv420p10le",
+      "matchedFrames": 3,
+      "adapter": "default",
+      "decoder": "FFmpeg CLI D3D11VA",
+      "reference": "software",
+      "size": "640x360",
+      "rate": 60,
+      "readback": "test only"
+    }
+  ],
+  "av1_444": "8 and 10 bit failed D3D11VA initialization on default adapter. libdav1d successful.",
+  "cargo": [
+    {
+      "command": "cargo clippy --manifest-path crates/moondrop-player/Cargo.toml --all-targets -- -D warnings",
+      "exitCode": 0,
+      "file": "F:\\moondrop-build-cache\\tmp-player\\track-p\\evidence\\cargo-1.txt"
+    },
+    {
+      "command": "cargo test --manifest-path crates/moondrop-player/Cargo.toml",
+      "exitCode": 0,
+      "file": "F:\\moondrop-build-cache\\tmp-player\\track-p\\evidence\\cargo-2.txt"
+    },
+    {
+      "command": "cargo test --manifest-path crates/moondrop-player/Cargo.toml --test native_session --test input_sequences --test drop_queue -- --test-threads=1",
+      "exitCode": 101,
+      "file": "F:\\moondrop-build-cache\\tmp-player\\track-p\\evidence\\cargo-3.txt"
+    }
+  ],
+  "testCount": 0,
+  "unimplemented": [
+    "U-K01..07",
+    "U-P01..05",
+    "U-A01..02",
+    "U-D01..02",
+    "native_session",
+    "input_sequences",
+    "drop_queue"
+  ],
+  "cargoToolchain": "stable-x86_64-pc-windows-msvc 1.100.1",
+  "autoResumeVerified": false,
+  "gatewayPreflight": "127.0.0.1:8352 connection refused, no coding requests sent",
+  "actualProvider": null
+}

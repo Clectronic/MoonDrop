@@ -1,0 +1,243 @@
+diff --git a/app/app.pro b/app/app.pro
+index 1c0661b309d9b2d1cb436884dddcf7ae01daf390..85e92a32c5172e9ae8ab09e2e39fa6a6aa4f2c01 100644
+--- a/app/app.pro
++++ b/app/app.pro
+@@ -191,6 +191,7 @@ SOURCES += \
+     streaming/input/keyboard.cpp \
+     streaming/input/mouse.cpp \
+     streaming/input/reltouch.cpp \
++    streaming/moondrop_ipc.cpp \
+     streaming/session.cpp \
+     streaming/audio/audio.cpp \
+     streaming/audio/renderers/sdlaud.cpp \
+@@ -228,6 +229,7 @@ HEADERS += \
+     cli/startstream.h \
+     settings/streamingpreferences.h \
+     streaming/input/input.h \
++    streaming/moondrop_ipc.h \
+     streaming/session.h \
+     streaming/audio/renderers/renderer.h \
+     streaming/audio/renderers/sdl.h \
+diff --git a/app/streaming/moondrop_ipc.cpp b/app/streaming/moondrop_ipc.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..4208a5e4815a9de588e36c785a98bb0392aebae7
+--- /dev/null
++++ b/app/streaming/moondrop_ipc.cpp
+@@ -0,0 +1,126 @@
++#include "moondrop_ipc.h"
++#include "SDL_compat.h"
++
++#include <QCoreApplication>
++#include <QDeadlineTimer>
++#include <QDir>
++#include <QFile>
++#include <QHostAddress>
++#include <QJsonArray>
++#include <QJsonDocument>
++#include <QJsonObject>
++#include <QNetworkProxy>
++#include <QRegularExpression>
++#include <QStandardPaths>
++#include <QTcpSocket>
++#include <QThreadPool>
++
++namespace
++{
++bool readCredentials(quint16& port, QByteArray& token)
++{
++    QStringList files;
++#ifdef Q_OS_WIN
++    for (const char* var : {"LOCALAPPDATA", "PROGRAMDATA"}) {
++        const QString base = qEnvironmentVariable(var);
++        if (!base.isEmpty()) {
++            files << base + "/MoonDrop/ipc.json";
++        }
++    }
++#else
++    // Also resolve the daemon's data root (XDG_DATA_HOME or macOS Application Support).
++    files << QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation) + "/ipc.json"
++          << QStandardPaths::writableLocation(QStandardPaths::GenericDataLocation) + "/MoonDrop/ipc.json"
++          << QDir::homePath() + "/.local/share/MoonDrop/ipc.json";
++    files.removeDuplicates();
++#endif
++
++    for (const QString& path : files) {
++        QFile file(path);
++        if (!file.open(QIODevice::ReadOnly) || file.size() > 4096) {
++            continue;
++        }
++        const QJsonObject auth = QJsonDocument::fromJson(file.read(4096)).object();
++        const int number = auth.value("port").toInt();
++        const QString key = auth.value("token").toString();
++        if (number >= 1 && number <= 65535 && !key.isEmpty() &&
++                !key.contains(QRegularExpression("[^0-9a-fA-F]"))) {
++            port = static_cast<quint16>(number);
++            token = key.toLatin1();
++            return true;
++        }
++    }
++    return false;
++}
++
++bool postDrop(quint16 port, const QByteArray& token, const QByteArray& body)
++{
++    const QByteArray request = "POST /v1/drop HTTP/1.1\r\nHost: 127.0.0.1:" + QByteArray::number(port) +
++        "\r\nAuthorization: Bearer " + token +
++        "\r\nContent-Type: application/json\r\nContent-Length: " + QByteArray::number(body.size()) +
++        "\r\nConnection: close\r\n\r\n" + body;
++
++    QTcpSocket socket;
++    socket.setProxy(QNetworkProxy::NoProxy);
++    socket.setReadBufferSize(1024);
++    // Share one deadline across connect, all partial writes, and the HTTP status line.
++    QDeadlineTimer deadline(2000, Qt::PreciseTimer);
++    socket.connectToHost(QHostAddress::LocalHost, port);
++    if (!socket.waitForConnected(deadline.remainingTime()) || socket.write(request) != request.size()) {
++        return false;
++    }
++    while (socket.bytesToWrite() > 0) {
++        if (deadline.hasExpired() || !socket.waitForBytesWritten(deadline.remainingTime())) {
++            return false;
++        }
++    }
++    while (!socket.canReadLine()) {
++        if (deadline.hasExpired() || !socket.waitForReadyRead(deadline.remainingTime())) {
++            return false;
++        }
++    }
++    return socket.readLine().startsWith("HTTP/1.1 202 ");
++}
++
++class DropTask final : public QRunnable
++{
++public:
++    DropTask(const QStringList& paths, const QString& hint)
++        : m_Paths(paths), m_Hint(hint) {}
++
++    void run() override
++    {
++        quint16 port;
++        QByteArray token;
++        if (!readCredentials(port, token)) {
++            SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "MoonDrop: missing or invalid ipc.json");
++            return;
++        }
++        const QJsonObject drop {
++            {"paths", QJsonArray::fromStringList(m_Paths)},
++            {"active_host_hint", m_Hint}
++        };
++        if (!postDrop(port, token, QJsonDocument(drop).toJson(QJsonDocument::Compact))) {
++            SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION, "MoonDrop: daemon unavailable or drop not accepted");
++        }
++    }
++
++private:
++    const QStringList m_Paths;
++    const QString m_Hint;
++};
++}
++
++void MoonDropIpc::dispatchDropAsync(const QStringList& paths, const QString& activeHostHint)
++{
++    // The Qt main loop is suspended during streaming. Never wait for a worker or queue a backlog.
++    static QThreadPool* const pool = [] {
++        auto* workers = new QThreadPool(QCoreApplication::instance());
++        workers->setMaxThreadCount(2);
++        return workers;
++    }();
++    auto* task = new DropTask(paths, activeHostHint);
++    if (!pool->tryStart(task)) {
++        delete task;
++    }
++}
+diff --git a/app/streaming/moondrop_ipc.h b/app/streaming/moondrop_ipc.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..027dee390ffc0893f5527cce729820f38fc39a82
+--- /dev/null
++++ b/app/streaming/moondrop_ipc.h
+@@ -0,0 +1,8 @@
++#pragma once
++
++#include <QStringList>
++
++namespace MoonDropIpc
++{
++    void dispatchDropAsync(const QStringList& paths, const QString& activeHostHint);
++}
+diff --git a/app/streaming/session.cpp b/app/streaming/session.cpp
+index 40c1e59c8c06b5a4c87079b2275943491b28c7c7..f39a3eec7d707b26670b249fbd5bd042df2d4a75 100644
+--- a/app/streaming/session.cpp
++++ b/app/streaming/session.cpp
+@@ -1,4 +1,5 @@
+ #include "session.h"
++#include "moondrop_ipc.h"
+ #include "settings/streamingpreferences.h"
+ #include "streaming/streamutils.h"
+ #include "backend/richpresencemanager.h"
+@@ -1846,6 +1847,12 @@ void Session::exec()
+     std::string windowName = QString(m_Computer->name + " - Moonlight").toStdString();
+ #endif
+ 
++    SDL_EventState(SDL_DROPFILE, SDL_ENABLE);
++#if SDL_VERSION_ATLEAST(2, 0, 5)
++    SDL_EventState(SDL_DROPBEGIN, SDL_ENABLE);
++    SDL_EventState(SDL_DROPCOMPLETE, SDL_ENABLE);
++#endif
++
+     m_Window = SDL_CreateWindow(windowName.c_str(),
+                                 x,
+                                 y,
+@@ -1960,6 +1967,11 @@ void Session::exec()
+     // Switch to async logging mode when we enter the SDL loop
+     StreamUtils::enterAsyncLoggingMode();
+ 
++    const QString address = m_Computer->activeAddress.address();
++    const QString activeHostHint = address.isEmpty() ? m_Computer->name : address;
++    QStringList droppedPaths;
++    bool inDropBatch = false;
++
+     // Hijack this thread to be the SDL main thread. We have to do this
+     // because we want to suspend all Qt processing until the stream is over.
+     SDL_Event event;
+@@ -1996,6 +2008,41 @@ void Session::exec()
+         }
+ #endif
+         switch (event.type) {
++#if SDL_VERSION_ATLEAST(2, 0, 5)
++        case SDL_DROPBEGIN:
++            droppedPaths.clear();
++            inDropBatch = true;
++            break;
++
++        case SDL_DROPCOMPLETE:
++            if (!droppedPaths.isEmpty()) {
++                MoonDropIpc::dispatchDropAsync(droppedPaths, activeHostHint);
++                droppedPaths.clear();
++            }
++            inDropBatch = false;
++            break;
++
++        case SDL_DROPTEXT:
++            SDL_free(event.drop.file);
++            break;
++#endif
++        case SDL_DROPFILE:
++        {
++            QString path;
++            if (event.drop.file && *event.drop.file) {
++                path = QString::fromUtf8(event.drop.file);
++            }
++            SDL_free(event.drop.file);
++            if (!path.isEmpty()) {
++                droppedPaths.append(path);
++                if (!inDropBatch) {
++                    MoonDropIpc::dispatchDropAsync(droppedPaths, activeHostHint);
++                    droppedPaths.clear();
++                }
++            }
++            break;
++        }
++
+         case SDL_QUIT:
+             SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
+                         "Quit event received");

@@ -1,0 +1,30 @@
+[package]
+name = "moondrop-mesh"
+version = "3.0.0"
+edition = "2021"
+publish = false
+
+[features]
+default = []
+kcp = ["easytier/kcp"]
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+toml = "1.1"
+tokio = { version = "1", features = ["macros", "sync", "time", "rt-multi-thread"] }
+uuid = { version = "1", features = ["v4", "v5"] }
+url = "2.5"
+zeroize = "1"
+thiserror = "2"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+
+[target.'cfg(windows)'.dependencies]
+# Local override for the pinned tree prepared by patches/mesh/apply-mesh-patches.ps1.
+easytier = { path = "F:/moondrop-build-cache/easytier-src/easytier", version = "=2.7.2", default-features = false, features = ["tun", "smoltcp", "management", "aes-gcm", "tcp-hole-punch", "upnp", "dns-resolver"] }
+windows = { version = "0.62", features = ["Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock"] }
+
+[target.'cfg(not(windows))'.dependencies]
+easytier = { path = "F:/moondrop-build-cache/easytier-src/easytier", version = "=2.7.2", default-features = false, features = ["smoltcp", "management", "aes-gcm", "tcp-hole-punch", "dns-resolver"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }
